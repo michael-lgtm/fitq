@@ -977,6 +977,7 @@ def _run_eval_passes(
 
                 ex_mod_l = arch.experts(layer) if hasattr(arch, "experts") else None
                 has_offload = bool(ex_mod_l is not None and getattr(ex_mod_l, "_offload_experts", False))
+                del ex_mod_l
                 n_swapped, n_a8 = _apply_hx_layer(
                     arch, layer, phys_l, hx, lin_names,
                     activation=activation, sim_tp=sim_tp, skipped_tables=skipped_tables,
