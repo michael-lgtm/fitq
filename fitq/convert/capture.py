@@ -76,6 +76,11 @@ class HessianHooks:
         k = X.shape[0] // max(vm.numel(), 1)
         if x.dim() >= 3 and x.shape[0] * x.shape[1] == vm.numel() and k * vm.numel() == X.shape[0]:
             return vm.repeat_interleave(k)
+        # Sequence-compressed projections (e.g. DeepSeek-V4.1 indexer wk with stride-r pooling):
+        # input is [B, S // r, D] while valid_mask has B * S tokens.
+        r = vm.numel() // max(X.shape[0], 1)
+        if x.dim() >= 3 and r > 1 and r * X.shape[0] == vm.numel() and x.shape[0] * x.shape[1] == X.shape[0]:
+            return vm.reshape(X.shape[0], r).any(dim=-1)
         raise RuntimeError(f"HessianHooks: {name}: input {tuple(x.shape)}, {vm.numel()} valid_mask tokens")
 
     def _set(self, name: str, lead: str):
