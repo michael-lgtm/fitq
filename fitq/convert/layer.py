@@ -1057,7 +1057,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
             # the calls loaded, pinned and copied to the card one call ahead (fitq.convert.runtime.streamio): the same tensors
             for ci, (x, idx, w, *pw) in enumerate(calls_on(rec_calls, dev)):   # pw: --position-weights (4-element calls)
                 tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci)
-            eres = tap.result()
+            eres = tap.result(consume=True)
             if _GC_EACH_TAP:
                 # card tensors that are only reachable through reference cycles wait for the cyclic collector, which
                 # runs rarely in a long layer: collect once per tap group (frees unreachable objects only)

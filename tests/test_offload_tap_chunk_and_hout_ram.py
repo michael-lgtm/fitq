@@ -329,3 +329,52 @@ def test_sparse_attn_pytorch_chunked_checkpoint_parity_and_planted_fault():
             _sparse_attn_pytorch(q0, kv0, sink0, topk_bad, scale),
             _sparse_attn_reference(q0, kv0, sink0, topk, scale),
         )
+
+
+def test_expert_tap_result_consume_bit_exact_and_releases_fp64():
+    """ExpertTap.result(consume=True) must match result(consume=False) bit-for-bit on
+    every field while releasing the FP64 accumulators immediately to avoid 9+ GiB peaks."""
+    import torch.nn as nn
+    from fitq.convert.capture import ExpertTap
+    from fitq.convert.runtime.subprocess_orch import subprocess_env
+
+    class _StubExperts(nn.Module):
+        def __init__(self, E: int, I: int, D: int, g: torch.Generator):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * I, D, generator=g, dtype=torch.float32) * 0.2)
+            self.down_proj = nn.Parameter(torch.randn(E, D, I, generator=g, dtype=torch.float32) * 0.2)
+            self.act_fn = torch.nn.functional.silu
+
+    g = torch.Generator().manual_seed(777)
+    E, I, D, T, K = 4, 8, 16, 12, 2
+    ex = _StubExperts(E, I, D, g)
+    x = torch.randn(T, D, generator=g, dtype=torch.float32)
+    idx = torch.tensor([[0, 1], [1, 2], [2, 3], [0, 3]] * 3, dtype=torch.long)
+    w = torch.full((T, K), 0.5, dtype=torch.float32)
+
+    tap_keep = ExpertTap(ex, [0, 1, 2, 3], device="cpu")
+    tap_cons = ExpertTap(ex, [0, 1, 2, 3], device="cpu")
+    tap_keep.feed(x, idx, w)
+    tap_cons.feed(x, idx, w)
+
+    ref1 = tap_keep.result()
+    ref2 = tap_keep.result()  # consume=False must stay repeatable
+    got = tap_cons.result(consume=True)
+
+    for k in ("Hall", "R", "Rd", "Ad", "gbar", "n"):
+        assert torch.equal(ref1[k], ref2[k]), f"consume=False changed {k} on repeat call"
+        assert torch.equal(got[k], ref1[k]), f"consume=True diverged from consume=False on {k}"
+    assert got["ntok"] == ref1["ntok"] and got["experts"] == ref1["experts"]
+    # FP64 accumulators must be released immediately by consume=True.
+    assert tap_cons.Hall is None and tap_cons.R is None and tap_cons.Rd is None
+    assert tap_cons.Ad is None and tap_cons.gsum is None and tap_cons.n is None
+
+    # Planted-fault control: perturbing tap_keep.R changes output vs got.
+    tap_keep.R[0, 0, 0] += 1.0
+    assert not torch.equal(tap_keep.result()["R"], got["R"])
+
+    # Subprocess allocator config default (and override preservation) on Linux CUDA.
+    env_def = subprocess_env({})
+    assert "expandable_segments:True" in env_def.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    env_ovr = subprocess_env({"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"})
+    assert env_ovr["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:128"
