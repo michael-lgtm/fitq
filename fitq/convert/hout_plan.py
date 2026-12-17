@@ -316,18 +316,21 @@ def _layer_needs_dense_hout(arch, layer_idx: int, wm_groups: dict[str, str] | No
 
 
 def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: int, labels: int,
-                  kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> None:
-    """the finished blocks tile the rows 0..N-1 of `ids` in order, with one model / seed / label rule / file list"""
+                  kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+                  row0: int = 0) -> None:
+    """the finished blocks tile the rows ``row0..row0+N-1`` of ``ids`` in order, with one model / seed / label rule / file list"""
     N, S = ids.shape
-    r0 = 0
+    base_r0 = int(row0)
+    r0 = base_r0
     for p, m in zip(parts, mans):
+        off = r0 - base_r0
         if m.get("row0", 0) != r0 or m["seq_len"] != S or m["seed"] != seed or m["builder"] != BUILDER \
                 or m["version"] != VERSION or pathfree(m["model"]) != pathfree(mans[0]["model"]) \
                 or m.get("labels_k", 1) != labels:
             raise HoutError(f"{p}: block starts at row {m.get('row0', 0)} (expected {r0}) or differs in seq_len / seed / "
                             f"builder / model from the first block, or was built with {m.get('labels_k', 1)} label "
                             f"draws ({labels} expected)")
-        if m["rows_sha256"] != ids_sha256(ids[r0:r0 + m["rows"]]):
+        if m["rows_sha256"] != ids_sha256(ids[off:off + m["rows"]]):
             raise HoutError(f"{p}: its rows are not rows {r0}..{r0 + m['rows'] - 1} of the text")
         if sorted(m["files"]) != sorted(mans[0]["files"]):
             raise HoutError(f"{p}: other statistics files than the first block")
@@ -343,18 +346,22 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
         if (m.get("kl_mask_sha256") is not None) != (mans[0].get("kl_mask_sha256") is not None):
             raise HoutError(f"{p}: kl_mask_sha256 presence differs from the first block (--kl-mask must match across blocks)")
         if kl_mask is not None and m.get("kl_mask_sha256") is not None:
-            if m["kl_mask_sha256"] != _kl_mask_sha256(kl_mask[r0:r0 + m["rows"]]):
+            if m["kl_mask_sha256"] != _kl_mask_sha256(kl_mask[off:off + m["rows"]]):
                 raise HoutError(f"{p}: kl_mask_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of kl_mask")
         if valid_mask is not None:
-            sub_vm = valid_mask[r0:r0 + m["rows"]]
+            sub_vm = valid_mask[off:off + m["rows"]]
             want_vm_sha = None if bool(sub_vm.all().item()) else _mask_sha256(sub_vm)
             if m.get("valid_mask_sha256") != want_vm_sha:
                 raise HoutError(f"{p}: valid_mask_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of valid_mask")
         r0 += m["rows"]
-    if r0 != N:
-        raise HoutError(f"blocks cover rows 0..{r0 - 1}, the text has {N}")
-    if text.get("rows") != N or text.get("base_ids_sha256", ids_sha256(ids)) != ids_sha256(ids):
-        raise HoutError(f"text dict {text!r} does not describe the {N} rows passed in")
+    if r0 != base_r0 + N:
+        raise HoutError(f"blocks cover rows {base_r0}..{r0 - 1}, expected {base_r0}..{base_r0 + N - 1}")
+    total_rows = text.get("rows")
+    if base_r0 == 0 and (total_rows is None or total_rows == N):
+        if total_rows != N or text.get("base_ids_sha256", ids_sha256(ids)) != ids_sha256(ids):
+            raise HoutError(f"text dict {text!r} does not describe the {N} rows passed in")
+    elif total_rows is not None and base_r0 + N > int(total_rows):
+        raise HoutError(f"partial merge slice {base_r0}:{base_r0 + N} exceeds text rows {total_rows}")
 
 
 def _load_verified_torch(fp: Path, expected_sha: str) -> dict:
@@ -409,14 +416,17 @@ def _merge_files(out: Path, jobs: list, procs: int, done) -> None:
 
 
 def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text: dict, seed: int, labels: int,
-                     kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> None:
+                     kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+                     row0: int = 0) -> None:
     N, S = ids.shape
     sig = {k: mans[0]["signature"][k] for k in ("builder", "version", "model", "seq_len", "seed")}
     sig.update(text=dict(text), rows=N, rows_sha256=ids_sha256(ids))
     man = dict(builder=BUILDER, version=VERSION, model=mans[0]["model"], text=dict(text), rows=N, seq_len=S, seed=seed,
-               rows_sha256=ids_sha256(ids), files=files, row0=0,
-               blocks=[{"row0": m.get("row0", 0), "rows": m["rows"], "files": m["files"], "commit": m["commit"],
-                        "seconds": m["seconds"]} for m in mans],
+               rows_sha256=ids_sha256(ids), files=files, row0=int(row0),
+               commit=mans[0].get("commit", ""),
+               seconds=round(sum(float(m.get("seconds", 0.0)) for m in mans), 2),
+               blocks=[{"row0": m.get("row0", 0), "rows": m["rows"], "files": m["files"],
+                        "commit": m.get("commit", ""), "seconds": m.get("seconds", 0.0)} for m in mans],
                labels=mans[0]["labels"], arithmetic=mans[0]["arithmetic"] + "; blocks summed in order (merge)",
                code_sha256=mans[0]["code_sha256"], signature=sig)
     if labels > 1:
@@ -441,7 +451,8 @@ def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text
 
 
 def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print, labels: int = 1,
-          procs: int = 1, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> Path:
+          procs: int = 1, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+          row0: int = 0) -> Path:
     """Sum K finished row-block builds into ``out_dir`` in block order."""
     out = Path(out_dir)
     ids = ids.cpu().contiguous()
@@ -451,13 +462,13 @@ def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, lo
         if not mp.exists():
             raise HoutError(f"{p}: not a finished statistics build (no manifest.json)")
         mans.append(json.loads(mp.read_text()))
-    _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask, valid_mask=valid_mask)
+    _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask, valid_mask=valid_mask, row0=row0)
     out.mkdir(parents=True, exist_ok=True)
     files = {}
     _merge_files(out, [(n, parts, [m["files"][n] for m in mans]) for n in sorted(mans[0]["files"])], procs,
                  lambda n, sha: files.__setitem__(n, sha))
     _merged_manifest(out, mans, {n: files[n] for n in sorted(files)}, ids, text, seed, labels,
-                     kl_mask=kl_mask, valid_mask=valid_mask)
+                     kl_mask=kl_mask, valid_mask=valid_mask, row0=row0)
     log(f"hout: merged {len(parts)} row blocks ({ids.shape[0]} rows) -> {out}")
     return out
 
@@ -483,7 +494,8 @@ def _is_stub(fp: Path) -> bool:
 def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print, labels: int = 1,
                  works: list | None = None, consume: bool = False, poll_sec: float = 60.0,
                  budget_min: float | None = None, stop_file=None, procs: int = 1,
-                 kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> Path:
+                 kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+                 row0: int = 0) -> Path:
     """Streaming merge while row blocks are still building (optionally stubbing consumed block files)."""
     out = Path(out_dir)
     parts = [Path(p) for p in parts]
@@ -528,14 +540,14 @@ def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int 
         mans = [json.loads((p / "manifest.json").read_text()) if (p / "manifest.json").exists() else None
                 for p in parts]
         if all(m is not None for m in mans):
-            _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask, valid_mask=valid_mask)
+            _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask, valid_mask=valid_mask, row0=row0)
             if set(mans[0]["files"]) - set(fol["merged"]):
                 continue
             for n in mans[0]["files"]:
                 if fol["used"][n] != [m["files"][n] for m in mans]:
                     raise HoutError(f"{n}: merged from block files whose sha256 differ from the blocks' manifests")
             _merged_manifest(out, mans, {n: fol["merged"][n] for n in sorted(mans[0]["files"])}, ids, text, seed, labels,
-                             kl_mask=kl_mask, valid_mask=valid_mask)
+                             kl_mask=kl_mask, valid_mask=valid_mask, row0=row0)
             log(f"hout follow: merged {len(parts)} row blocks ({ids.shape[0]} rows) -> {out}")
             return out
         if stop_file is not None and Path(stop_file).exists():

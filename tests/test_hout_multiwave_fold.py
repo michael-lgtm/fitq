@@ -1,0 +1,314 @@
+"""Regression tests for multi-wave hout folding + FOLLOW_CONSUME orchestration
+and partial-wave --row-range merge bit-exactness."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import torch
+
+from fitq.convert.hout_plan import (
+    BUILDER,
+    VERSION,
+    HoutError,
+    _is_stub,
+    _kl_mask_sha256,
+    _mask_sha256,
+    atomic_hash_torch_save,
+    ids_sha256,
+    merge,
+    merge_follow,
+)
+from fitq.convert.runtime.subprocess_orch import run_parallel_shard_merge
+
+
+def _write_fake_shard(
+    shard_dir: Path,
+    *,
+    ids_slice: torch.Tensor,
+    kl_slice: torch.Tensor,
+    vm_slice: torch.Tensor,
+    row0: int,
+    text: dict,
+    seed: int,
+    layer_payloads: dict[str, dict],
+) -> None:
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    files: dict[str, str] = {}
+    for fname, payload in layer_payloads.items():
+        files[fname] = atomic_hash_torch_save(payload, shard_dir / fname)
+    n_rows, seq_len = ids_slice.shape
+    model_meta = {"model_type": "deepseek_v41", "layers": len(layer_payloads), "hidden": 16}
+    sig = {
+        "builder": BUILDER,
+        "version": VERSION,
+        "model": model_meta,
+        "seq_len": seq_len,
+        "seed": seed,
+        "text": dict(text),
+        "rows": n_rows,
+        "rows_sha256": ids_sha256(ids_slice),
+        "kl_mask_sha256": _kl_mask_sha256(kl_slice),
+    }
+    man = {
+        "builder": BUILDER,
+        "version": VERSION,
+        "model": model_meta,
+        "text": dict(text),
+        "rows": n_rows,
+        "seq_len": seq_len,
+        "seed": seed,
+        "rows_sha256": ids_sha256(ids_slice),
+        "files": files,
+        "row0": row0,
+        "commit": "deadbeef",
+        "seconds": 12.5,
+        "labels": 1,
+        "arithmetic": "split",
+        "arith": "split",
+        "code_sha256": "0" * 64,
+        "kl_mask_sha256": _kl_mask_sha256(kl_slice),
+        "signature": sig,
+    }
+    if not bool(vm_slice.all().item()):
+        vm_sha = _mask_sha256(vm_slice)
+        man["valid_mask_sha256"] = vm_sha
+        sig["valid_mask_sha256"] = vm_sha
+    (shard_dir / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+
+
+def test_partial_wave_fold_then_final_merge_is_bit_exact(tmp_path: Path):
+    """Folding wave 1 (shards 0..3) via merge_follow --consume and then merging
+    [hout_wave_0, shards 4..7] produces 0-bit identical layer files and manifests
+    to a single-pass merge of all 8 shards, while stubbing consumed shard files."""
+    g = torch.Generator().manual_seed(2026)
+    total_rows, seq_len = 32, 8
+    ids = torch.randint(0, 500, (total_rows, seq_len), generator=g, dtype=torch.int32)
+    kl_mask = torch.randint(0, 2, (total_rows, seq_len), generator=g, dtype=torch.bool)
+    valid_mask = torch.ones((total_rows, seq_len), dtype=torch.bool)
+    # Mix partial-False and all-True slices across shards.
+    valid_mask[0:4, -2:] = False
+    valid_mask[20:24, -1:] = False
+    text = {"text_id": "unit", "ids_sha256": ids_sha256(ids), "rows": total_rows, "base_ids_sha256": ids_sha256(ids)}
+    seed = 0
+
+    ranges = [(i * 4, (i + 1) * 4) for i in range(8)]
+    payloads_per_shard = []
+    for i in range(8):
+        payloads_per_shard.append({
+            "layer000.pt": {
+                "dense": {"wq": torch.randn(4, 4, generator=g, dtype=torch.float32)},
+                "experts": {
+                    "Rg": torch.randn(2, 4, generator=g, dtype=torch.float32),
+                    "Ru": torch.randn(2, 4, generator=g, dtype=torch.float32),
+                    "Rd": torch.randn(2, 4, generator=g, dtype=torch.float32),
+                    "Ad": torch.randn(2, 4, generator=g, dtype=torch.float32),
+                    "gsum": torch.randn(2, generator=g, dtype=torch.float32),
+                    "n": torch.randint(1, 5, (2,), generator=g, dtype=torch.int64),
+                    "ntok": 10 + i,
+                },
+            },
+            "layer001.pt": {
+                "dense": {"wo": torch.randn(4, 4, generator=g, dtype=torch.float64)},
+            },
+        })
+
+    ref_shards = []
+    fold_shards = []
+    for i, (r0, r1) in enumerate(ranges):
+        for root, bucket in ((tmp_path / "ref", ref_shards), (tmp_path / "fold", fold_shards)):
+            sdir = root / f"hout_shard_{i}"
+            _write_fake_shard(
+                sdir,
+                ids_slice=ids[r0:r1],
+                kl_slice=kl_mask[r0:r1],
+                vm_slice=valid_mask[r0:r1],
+                row0=r0,
+                text=text,
+                seed=seed,
+                layer_payloads=payloads_per_shard[i],
+            )
+            bucket.append(sdir)
+
+    out_ref = tmp_path / "ref" / "hout"
+    merge(ref_shards, out_ref, ids, text, seed=seed, log=lambda _m: None, procs=1, kl_mask=kl_mask, valid_mask=valid_mask)
+
+    # Fold wave 0 (shards 0..3 -> rows 0:16) with consume=True.
+    wave0_dir = tmp_path / "fold" / "hout_wave_0"
+    merge_follow(
+        fold_shards[:4],
+        wave0_dir,
+        ids[0:16],
+        text,
+        seed=seed,
+        log=lambda _m: None,
+        consume=True,
+        poll_sec=0.01,
+        procs=1,
+        kl_mask=kl_mask[0:16],
+        valid_mask=valid_mask[0:16],
+        row0=0,
+    )
+    # Every wave-0 shard .pt file must now be stubbed.
+    for sdir in fold_shards[:4]:
+        for fname in ("layer000.pt", "layer001.pt"):
+            assert _is_stub(sdir / fname), f"expected consumed stub at {sdir / fname}"
+
+    # Final merge across [hout_wave_0, shards 4..7] with consume=True.
+    out_fold = tmp_path / "fold" / "hout"
+    merge_follow(
+        [wave0_dir, *fold_shards[4:]],
+        out_fold,
+        ids,
+        text,
+        seed=seed,
+        log=lambda _m: None,
+        consume=True,
+        poll_sec=0.01,
+        procs=1,
+        kl_mask=kl_mask,
+        valid_mask=valid_mask,
+        row0=0,
+    )
+    for pdir in (wave0_dir, *fold_shards[4:]):
+        for fname in ("layer000.pt", "layer001.pt"):
+            assert _is_stub(pdir / fname), f"expected consumed stub at {pdir / fname}"
+
+    man_ref = json.loads((out_ref / "manifest.json").read_text(encoding="utf-8"))
+    man_fold = json.loads((out_fold / "manifest.json").read_text(encoding="utf-8"))
+    assert man_fold["files"] == man_ref["files"]
+    assert man_fold["rows_sha256"] == man_ref["rows_sha256"]
+    assert man_fold["kl_mask_sha256"] == man_ref["kl_mask_sha256"]
+    assert man_fold["valid_mask_sha256"] == man_ref["valid_mask_sha256"]
+    for fname in ("layer000.pt", "layer001.pt"):
+        d_ref = torch.load(out_ref / fname, map_location="cpu")
+        d_fold = torch.load(out_fold / fname, map_location="cpu")
+        for k in d_ref["dense"]:
+            assert torch.equal(d_fold["dense"][k], d_ref["dense"][k])
+        if "experts" in d_ref:
+            for k, v in d_ref["experts"].items():
+                if isinstance(v, torch.Tensor):
+                    assert torch.equal(d_fold["experts"][k], v)
+                else:
+                    assert d_fold["experts"][k] == v
+
+    # Planted-fault control: wrong row0 slice must raise HoutError loudly.
+    bad_dir = tmp_path / "bad_wave"
+    raised = False
+    try:
+        merge(ref_shards[:4], bad_dir, ids[0:16], text, seed=seed, log=lambda _m: None, procs=1,
+              kl_mask=kl_mask[0:16], valid_mask=valid_mask[0:16], row0=4)
+    except HoutError:
+        raised = True
+    assert raised, "planted fault (mismatched row0=4) should have raised HoutError"
+
+
+def test_run_parallel_shard_merge_folds_nonfinal_wave_and_resumes_in_place(tmp_path: Path):
+    """Verify multi-wave hout orchestration:
+    1) Resuming with wave-0 shards already completed folds wave 0 -> hout_wave_0
+       with --follow --consume, deletes hout_shard_0..3 BEFORE wave 1 spawns,
+       and runs wave 1 with concurrent --follow --consume (--merge-procs 1) on
+       [hout_wave_0, hout_shard_4..7].
+    2) Resuming when hout_wave_0 already exists skips wave 0 completely."""
+    work = tmp_path / "r4.work"
+    hout_out = work / "hout"
+    work.mkdir(parents=True)
+
+    # Pre-populate wave 0 shards (0..3) with valid manifests (exact r4 resume state).
+    w0_ranges = [(0, 27), (27, 54), (54, 81), (81, 108)]
+    w1_ranges = [(108, 135), (135, 162), (162, 189), (189, 217)]
+    for idx, (r0, r1) in enumerate(w0_ranges):
+        sdir = work / f"hout_shard_{idx}"
+        sdir.mkdir(parents=True)
+        (sdir / "manifest.json").write_text(json.dumps({"row0": r0, "rows": r1 - r0, "files": {"layer000.pt": "a"}}), encoding="utf-8")
+
+    def _mk_stage() -> dict:
+        w0 = [{"gpu": str(i), "row_range": f"{r0}:{r1}", "out": str(work / f"hout_shard_{i}"), "wave": 0,
+               "argv": ["--out", str(work / f"hout_shard_{i}"), "--row-range", f"{r0}:{r1}"]}
+              for i, (r0, r1) in enumerate(w0_ranges)]
+        w1 = [{"gpu": str(i), "row_range": f"{r0}:{r1}", "out": str(work / f"hout_shard_{4 + i}"), "wave": 1,
+               "argv": ["--out", str(work / f"hout_shard_{4 + i}"), "--row-range", f"{r0}:{r1}"]}
+              for i, (r0, r1) in enumerate(w1_ranges)]
+        all_dirs = [sh["out"] for sh in (*w0, *w1)]
+        return {
+            "name": "hout",
+            "module": "fitq.convert.hout",
+            "multi_gpu": {
+                "mode": "row_range_merge",
+                "waves": [w0, w1],
+                "shards": [*w0, *w1],
+                "merge_argv": ["--model", "/m", "--out", str(hout_out), "--rows", "217", "--merge", *all_dirs],
+            },
+        }
+
+    events: list[tuple[str, list[str]]] = []
+    w0_deleted_before_w1 = []
+
+    class _FakeProc:
+        def __init__(self, argv: list[str]):
+            self.argv = argv
+
+        def wait(self) -> int:
+            return 0
+
+    def _write_out_manifest(argv: list[str]) -> None:
+        out_p = Path(argv[argv.index("--out") + 1])
+        out_p.mkdir(parents=True, exist_ok=True)
+        (out_p / "manifest.json").write_text(json.dumps({"files": {"layer000.pt": "b"}, "rows": 108}), encoding="utf-8")
+
+    def fake_run(_mod: str, argv: list[str], extra_env=None) -> int:
+        events.append(("run", list(argv)))
+        _write_out_manifest(argv)
+        return 0
+
+    def fake_spawn(_mod: str, argv: list[str], extra_env=None):
+        events.append(("spawn", list(argv)))
+        if "--merge" not in argv:
+            # Wave 1 shard spawn: verify wave 0 shard dirs were ALREADY deleted!
+            w0_deleted_before_w1.append(all(not (work / f"hout_shard_{i}").exists() for i in range(4)))
+        _write_out_manifest(argv)
+        return _FakeProc(list(argv))
+
+    rc = run_parallel_shard_merge(
+        _mk_stage(),
+        keep_work=False,
+        run_stage_fn=fake_run,
+        spawn_stage_fn=fake_spawn,
+        terminate_procs_fn=lambda _ps: None,
+    )
+    assert rc == 0
+    assert w0_deleted_before_w1 == [True, True, True, True]
+    # First event must be the idle wave-0 fold with --row-range 0:108, --follow, --consume, --merge-procs 2.
+    assert events[0][0] == "run"
+    fold_av = events[0][1]
+    assert "--follow" in fold_av and "--consume" in fold_av
+    assert fold_av[fold_av.index("--row-range") + 1] == "0:108"
+    assert fold_av[fold_av.index("--merge-procs") + 1] == "2"
+    assert fold_av[fold_av.index("--out") + 1] == str(work / "hout_wave_0")
+    # Last spawn must be final-wave follow_proc on [hout_wave_0, hout_shard_4..7] with --merge-procs 1.
+    final_follow_av = events[-1][1]
+    assert "--follow" in final_follow_av and "--consume" in final_follow_av
+    assert final_follow_av[final_follow_av.index("--merge-procs") + 1] == "1"
+    m0 = final_follow_av.index("--merge") + 1
+    assert final_follow_av[m0 : m0 + 5] == [
+        str(work / "hout_wave_0"),
+        *(str(work / f"hout_shard_{4 + i}") for i in range(4)),
+    ]
+    # Final cleanup must have removed hout_wave_0 and all hout_shard_* dirs while keeping hout/.
+    assert (hout_out / "manifest.json").is_file()
+    assert not (work / "hout_wave_0").exists()
+    assert all(not (work / f"hout_shard_{i}").exists() for i in range(8))
+
+    # Case B: Resume when hout_wave_0 already exists (wave 0 must be skipped without folding again).
+    (work / "hout_wave_0").mkdir(parents=True)
+    (work / "hout_wave_0" / "manifest.json").write_text(json.dumps({"files": {"layer000.pt": "c"}, "rows": 108}), encoding="utf-8")
+    events.clear()
+    rc2 = run_parallel_shard_merge(
+        _mk_stage(),
+        keep_work=False,
+        run_stage_fn=fake_run,
+        spawn_stage_fn=fake_spawn,
+        terminate_procs_fn=lambda _ps: None,
+    )
+    assert rc2 == 0
+    assert all(ev[0] == "spawn" for ev in events), f"expected wave 0 skip (no run), got {events}"
