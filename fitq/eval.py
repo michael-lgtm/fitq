@@ -1736,7 +1736,7 @@ def evaluate_checkpoint(
 
     from fitq.convert.arch import load_arch
 
-    arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
+    arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings, tap_chunk=0)
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 

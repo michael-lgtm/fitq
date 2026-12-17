@@ -388,6 +388,9 @@ def _build_hout_waves_plan(
     carry_mult: int | None = None, segment: int = 1, free_bytes_override: int | None = None,
     defer_disk_error: bool = False, offload_argv: list[str] | None = None,
     width_map: str | None = None, segment_arg: str | None = None,
+    max_host_ram_bytes: int | None = None, max_layer_params: int = 0,
+    is_moe: bool = False, offload_mode: str = "auto",
+    free_vram_bytes_override: int | None = None,
 ) -> dict | None:
     """Build disk-bounded sequential multi-wave ``hout`` plan when ``--row-chunk off`` exceeds free disk or N GPUs > 1."""
     n_rows_i = max(1, int(n_est_rows))
@@ -420,6 +423,24 @@ def _build_hout_waves_plan(
         return None
 
     n_parallel = max(1, len(gpus))
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0 and n_parallel > 1:
+        layer_bf16_b = max(0, int(max_layer_params)) * 2
+        will_offload = offload_mode == "always"
+        if not will_offload and offload_mode == "auto" and is_moe and layer_bf16_b > 0:
+            free_vram = free_vram_bytes_override
+            if free_vram is None and gpus:
+                from fitq.convert.runtime.subprocess_orch import query_nvidia_smi_gpus
+                smi = query_nvidia_smi_gpus()
+                sel = [str(g) for g in gpus if str(g) in smi]
+                if sel:
+                    free_vram = min(smi[gid][0] for gid in sel)
+            if free_vram is not None and free_vram > 0:
+                from fitq.convert.families._common import DEFAULT_OFFLOAD_HEADROOM_BYTES
+                usable_vram = max(0, int(free_vram) - int(DEFAULT_OFFLOAD_HEADROOM_BYTES))
+                will_offload = layer_bf16_b > usable_vram
+        per_shard_ram = (6 << 30) + (layer_bf16_b if will_offload else 0)
+        ram_budget = max(1, int(int(max_host_ram_bytes) * 0.85))
+        n_parallel = min(n_parallel, max(1, ram_budget // per_shard_ram))
     waves, flat_shards, shard_dirs, used_gpus_set, global_idx = [], [], [], [], 0
     for w_idx, (wr0, wr1) in enumerate(wave_spans):
         w_count = wr1 - wr0
@@ -462,6 +483,8 @@ def _build_hout_waves_plan(
             "has_history": bool(has_history), "carry_mult": carry_mult, "segment": int(max(1, segment)),
             "is_looped": bool(is_looped), "model_settings": model_settings, "offload_argv": list(offload_argv or ()),
             "width_map": width_map, "segment_arg": segment_arg,
+            "max_host_ram_bytes": max_host_ram_bytes, "max_layer_params": int(max_layer_params),
+            "is_moe": bool(is_moe), "offload_mode": str(offload_mode),
         },
     }
 
@@ -957,6 +980,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             defer_disk_error=(not bool(a.dry_run)) and (work_dir / "pipeline_state.json").is_file(),
             offload_argv=offload_argv,
             width_map=effective_width_map, segment_arg=a.hout_segment,
+            max_host_ram_bytes=max_host_ram_bytes,
+            max_layer_params=int(info.get("max_layer_params") or 0),
+            is_moe=is_moe, offload_mode=offload_mode,
         )
         if mg_hout is not None:
             if mg_hout.get("mode") == "deferred_disk_error":
@@ -1373,6 +1399,10 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
             carry_mult=wpp.get("carry_mult"), segment=int(wpp.get("segment", 1)),
             offload_argv=list(wpp.get("offload_argv") or ()),
             width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"),
+            max_host_ram_bytes=wpp.get("max_host_ram_bytes"),
+            max_layer_params=int(wpp.get("max_layer_params") or 0),
+            is_moe=bool(wpp.get("is_moe", False)),
+            offload_mode=str(wpp.get("offload_mode") or "auto"),
         )
         if rebuilt is None:
             st.pop("multi_gpu", None)

@@ -1311,8 +1311,8 @@ def estimate_hout_segment_terms(arch, *, blk: int = 16, experts: str = "off") ->
                     is_routed = False
                     if st_obj is not None and hasattr(st_obj, "classify"):
                         try:
-                            _, kind = st_obj.classify(k)
-                            is_routed = (kind == "expert")
+                            role, kind = st_obj.classify(k)
+                            is_routed = (role in ("experts", "expert") or kind == "expert")
                         except Exception:
                             is_routed = is_moe and ".experts." in rel
                     elif is_moe and ".experts." in rel:

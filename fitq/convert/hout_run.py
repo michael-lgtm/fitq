@@ -71,6 +71,7 @@ def main():
         offload_experts=a.offload_experts,
         offload_expert_chunk=a.offload_expert_chunk,
         expert_source=a.expert_source,
+        tap_chunk=0,
     )
     ids = torch.load(a.ids, map_location="cpu")
     text = json.loads(Path(a.text_json).read_text())

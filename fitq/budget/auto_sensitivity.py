@@ -289,7 +289,7 @@ def run_auto_sensitivity(
     try:
         arch = load_arch(str(model_path), str(dev), dtype, settings=model_settings,
                          offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
-                         expert_source=expert_source)
+                         expert_source=expert_source, tap_chunk=0)
         if getattr(arch, "read_pool", None) is None and hasattr(arch, "read_layer"):
             own_read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sens-ck-read")
             arch.read_pool = own_read_pool

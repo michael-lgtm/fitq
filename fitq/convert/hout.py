@@ -1817,7 +1817,7 @@ def _main_impl(argv=None) -> int:
         text = dict(text, rows=int(ids.shape[0]), base_ids_sha256=ids_sha256(ids))
     arch = load_arch(a.model, a.device, settings=a.model_settings,
                      offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
-                     expert_source=a.expert_source)
+                     expert_source=a.expert_source, tap_chunk=0)
     arch.offload_log = log
     log(f"hout: {arch.model_type} {arch.n_layers} layers, text {text['text_id']} rows {text['rows']}x{ids.shape[1]}, "
         f"seed {a.seed}{f', rows from {row0}' if row0 else ''}{f', {a.hout_labels} label draws' if a.hout_labels > 1 else ''}"
