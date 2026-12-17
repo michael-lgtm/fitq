@@ -17,6 +17,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from fitq.convert.families._common import (
     CarryStreamLayout,
@@ -76,24 +77,48 @@ def _hc_split_sinkhorn(
     return pre, post, comb
 
 
-def _sparse_attn_pytorch(
-    q: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, topk_idxs: torch.Tensor, softmax_scale: float,
+_SPARSE_ATTN_Q_CHUNK = 256
+
+
+def _sparse_attn_chunk(
+    q_c: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, topk_c: torch.Tensor, softmax_scale: float,
 ) -> torch.Tensor:
-    bsz, seqlen, n_heads, head_dim = q.shape
-    k_sel = topk_idxs.shape[-1]
-    if k_sel == 0:
-        return torch.zeros_like(q)
-    valid = topk_idxs >= 0
-    flat_idx = topk_idxs.clamp_min(0).long().reshape(bsz, seqlen * k_sel)
-    kv_sel = kv.gather(1, flat_idx.unsqueeze(-1).expand(-1, -1, head_dim)).view(bsz, seqlen, k_sel, head_dim)
-    scores = torch.einsum("bshd,bskd->bshk", q.float(), kv_sel.float()) * float(softmax_scale)
+    bsz, q_len, n_heads, head_dim = q_c.shape
+    k_sel = topk_c.shape[-1]
+    valid = topk_c >= 0
+    flat_idx = topk_c.clamp_min(0).long().reshape(bsz, q_len * k_sel)
+    if bsz == 1:
+        kv_sel = kv[0].index_select(0, flat_idx[0]).reshape(1, q_len, k_sel, head_dim)
+    else:
+        kv_sel = kv.gather(1, flat_idx.unsqueeze(-1).expand(-1, -1, head_dim)).view(bsz, q_len, k_sel, head_dim)
+    scores = torch.einsum("bshd,bskd->bshk", q_c.float(), kv_sel.float()) * float(softmax_scale)
     valid_m = valid.unsqueeze(2)
     scores = scores.masked_fill(~valid_m, float("-inf"))
     row_max = scores.amax(dim=-1, keepdim=True).clamp_min(-1e30)
     exp_s = torch.where(valid_m, torch.exp(scores - row_max), torch.zeros_like(scores))
     sink_exp = torch.exp(attn_sink.float().view(1, 1, n_heads, 1) - row_max)
-    probs = (exp_s / (exp_s.sum(dim=-1, keepdim=True) + sink_exp)).to(q.dtype)
+    probs = (exp_s / (exp_s.sum(dim=-1, keepdim=True) + sink_exp)).to(q_c.dtype)
     return torch.einsum("bshk,bskd->bshd", probs, kv_sel)
+
+
+def _sparse_attn_pytorch(
+    q: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, topk_idxs: torch.Tensor, softmax_scale: float,
+) -> torch.Tensor:
+    seqlen = q.shape[1]
+    if seqlen == 0 or topk_idxs.shape[-1] == 0:
+        return torch.zeros_like(q)
+    use_ckpt = torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad or attn_sink.requires_grad)
+    if seqlen <= _SPARSE_ATTN_Q_CHUNK and not use_ckpt:
+        return _sparse_attn_chunk(q, kv, attn_sink, topk_idxs, softmax_scale)
+    outs = []
+    for s0 in range(0, seqlen, _SPARSE_ATTN_Q_CHUNK):
+        s1 = min(s0 + _SPARSE_ATTN_Q_CHUNK, seqlen)
+        q_c, t_c = q[:, s0:s1], topk_idxs[:, s0:s1]
+        if use_ckpt:
+            outs.append(_grad_checkpoint(_sparse_attn_chunk, q_c, kv, attn_sink, t_c, softmax_scale, use_reentrant=False))
+        else:
+            outs.append(_sparse_attn_chunk(q_c, kv, attn_sink, t_c, softmax_scale))
+    return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
 
 
 def _get_window_topk_idxs(window_size: int, bsz: int, seqlen: int, device) -> torch.Tensor:

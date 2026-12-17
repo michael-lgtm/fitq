@@ -12,6 +12,7 @@ import torch
 
 from fitq.budget.memory import estimate_hout_segment_terms, hout_offload_vram_headroom_bytes
 from fitq.convert.families.base import FamilyAdapter
+from fitq.convert.families.deepseek_v41 import _SPARSE_ATTN_Q_CHUNK, _sparse_attn_pytorch
 from fitq.quantize import _build_hout_waves_plan
 
 
@@ -185,8 +186,8 @@ def test_build_hout_waves_plan_honors_max_host_ram_when_offloading(tmp_path: Pat
     assert plan_gpu["wave_plan_params"]["max_host_ram_bytes"] == 96 << 30
     assert plan_gpu["wave_plan_params"]["max_gram_dim"] == 4096
 
-    # DeepSeek-V4.1 (25.3 GiB layer, max_gram_dim=32768) on 61.86 GiB free VRAM:
-    # hout backward headroom (10 + 4.4 + 24 = 38.4 GiB) triggers CPU expert offload -> capped to 2 GPUs under 96 GiB.
+    # DeepSeek-V4.1 (25.3 GiB layer, max_gram_dim=32768) on 61.86 GiB free VRAM (64 GiB card):
+    # hout backward headroom (10 + 4.4 + 8 = 22.4 GiB) leaves ~39.5 GiB usable -> stays on all 4 GPUs.
     plan_dsv41_64g = _build_hout_waves_plan(
         **common,
         max_layer_params=int(13.6e9),
@@ -195,30 +196,31 @@ def test_build_hout_waves_plan_honors_max_host_ram_when_offloading(tmp_path: Pat
         free_vram_bytes_override=int(61.86 * (1 << 30)),
     )
     assert plan_dsv41_64g is not None
-    assert len(plan_dsv41_64g["waves"][0]) == 2
+    assert len(plan_dsv41_64g["waves"][0]) == 4
 
-    # Same DeepSeek-V4.1 on 80 GiB GPU (78 GiB free): fits on GPU even in hout backward -> all 4 GPUs.
-    plan_dsv41_80g = _build_hout_waves_plan(
+    # Same DeepSeek-V4.1 on a tighter 48 GiB GPU (46 GiB free):
+    # usable VRAM (~23.6 GiB) < 25.3 GiB layer weights -> triggers CPU offload and caps to 2 GPUs under 96 GiB.
+    plan_dsv41_48g = _build_hout_waves_plan(
         **common,
         max_layer_params=int(13.6e9),
         offload_mode="auto",
         max_gram_dim=32768,
-        free_vram_bytes_override=int(78.0 * (1 << 30)),
+        free_vram_bytes_override=int(46.0 * (1 << 30)),
     )
-    assert plan_dsv41_80g is not None
-    assert len(plan_dsv41_80g["waves"][0]) == 4
+    assert plan_dsv41_48g is not None
+    assert len(plan_dsv41_48g["waves"][0]) == 2
 
-    # Direct check of hout_offload_vram_headroom_bytes on _FakeArch (64 GiB vs 80 GiB).
+    # Direct check of hout_offload_vram_headroom_bytes on _FakeArch (64 GiB stays on GPU; 48 GiB offloads).
     hdr_dsv41 = hout_offload_vram_headroom_bytes(hout_acc_bytes=int(6.94 * (1 << 30)), max_gram_dim=32768)
     raw = _dsv41_layer_raw()
     arch_64g = _FakeArch(int(61.86 * (1 << 30)), tap_chunk=0)
     arch_64g.offload_vram_headroom_bytes = hdr_dsv41
     off_64, chk_64 = arch_64g._plan_layer_offload(raw, "layer 39")
-    assert len(off_64) == 2 and chk_64 is not None and chk_64 > 0
-    arch_80g = _FakeArch(int(78.0 * (1 << 30)), tap_chunk=0)
-    arch_80g.offload_vram_headroom_bytes = hdr_dsv41
-    off_80, chk_80 = arch_80g._plan_layer_offload(raw, "layer 39")
-    assert off_80 == set() and chk_80 is None
+    assert off_64 == set() and chk_64 is None
+    arch_48g = _FakeArch(int(46.0 * (1 << 30)), tap_chunk=0)
+    arch_48g.offload_vram_headroom_bytes = hdr_dsv41
+    off_48, chk_48 = arch_48g._plan_layer_offload(raw, "layer 39")
+    assert len(off_48) == 2 and chk_48 is not None and chk_48 > 0
 
     # Forced CPU offload (--offload-experts always) with 96 GiB cap: 31.3 GiB/shard -> capped to 2.
     plan_forced = _build_hout_waves_plan(
@@ -241,3 +243,89 @@ def test_build_hout_waves_plan_honors_max_host_ram_when_offloading(tmp_path: Pat
     )
     assert plan_huge is not None
     assert len(plan_huge["waves"][0]) == 1
+
+
+def _sparse_attn_reference(
+    q: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, topk_idxs: torch.Tensor, softmax_scale: float,
+) -> torch.Tensor:
+    """Original unchunked gather implementation used as 0-bit parity reference."""
+    bsz, seqlen, n_heads, head_dim = q.shape
+    k_sel = topk_idxs.shape[-1]
+    if seqlen == 0 or k_sel == 0:
+        return torch.zeros_like(q)
+    valid = topk_idxs >= 0
+    flat_idx = topk_idxs.clamp_min(0).long().reshape(bsz, seqlen * k_sel)
+    kv_sel = kv.gather(1, flat_idx.unsqueeze(-1).expand(-1, -1, head_dim)).view(bsz, seqlen, k_sel, head_dim)
+    scores = torch.einsum("bshd,bskd->bshk", q.float(), kv_sel.float()) * float(softmax_scale)
+    valid_m = valid.unsqueeze(2)
+    scores = scores.masked_fill(~valid_m, float("-inf"))
+    row_max = scores.amax(dim=-1, keepdim=True).clamp_min(-1e30)
+    exp_s = torch.where(valid_m, torch.exp(scores - row_max), torch.zeros_like(scores))
+    sink_exp = torch.exp(attn_sink.float().view(1, 1, n_heads, 1) - row_max)
+    probs = (exp_s / (exp_s.sum(dim=-1, keepdim=True) + sink_exp)).to(q.dtype)
+    return torch.einsum("bshk,bskd->bshd", probs, kv_sel)
+
+
+def test_sparse_attn_pytorch_chunked_checkpoint_parity_and_planted_fault():
+    """Chunked + checkpointed _sparse_attn_pytorch matches unchunked reference bit-for-bit
+    in forward (no-grad and grad-enabled) and matches backward gradients for both bsz=1
+    (index_select path) and bsz=2 (gather path) across multiple chunks."""
+    seqlen = _SPARSE_ATTN_Q_CHUNK + 44
+    kv_len = seqlen + 64
+    n_heads, head_dim, k_sel = 4, 32, 24
+    scale = head_dim ** -0.5
+
+    for bsz in (1, 2):
+        for dtype in (torch.float32, torch.bfloat16):
+            g = torch.Generator().manual_seed(1234 + bsz)
+            q0 = torch.randn(bsz, seqlen, n_heads, head_dim, generator=g, dtype=torch.float32).to(dtype)
+            kv0 = torch.randn(bsz, kv_len, head_dim, generator=g, dtype=torch.float32).to(dtype)
+            sink0 = torch.randn(n_heads, generator=g, dtype=torch.float32) * 0.25
+            topk = torch.randint(-4, kv_len, (bsz, seqlen, k_sel), generator=g, dtype=torch.int32)
+            # Match causal token 0 from _get_window_topk_idxs: one valid key + all other slots masked (-1).
+            topk[:, 0, :] = -1
+            topk[:, 0, 0] = 0
+            # Ensure every query row has at least one valid entry (as guaranteed by causal sliding window).
+            topk[:, :, 0] = topk[:, :, 0].clamp_min(0)
+            grad_out = torch.randn(bsz, seqlen, n_heads, head_dim, generator=g, dtype=torch.float32).to(dtype)
+
+            # No-grad forward: exact 0-bit parity.
+            with torch.no_grad():
+                ref_ng = _sparse_attn_reference(q0, kv0, sink0, topk, scale)
+                got_ng = _sparse_attn_pytorch(q0, kv0, sink0, topk, scale)
+            assert torch.equal(got_ng, ref_ng), f"no-grad mismatch for bsz={bsz}, dtype={dtype}"
+
+            # Grad-enabled forward + backward through gradient-checkpointed chunks.
+            q_r, kv_r, s_r = q0.clone().requires_grad_(True), kv0.clone().requires_grad_(True), sink0.clone().requires_grad_(True)
+            q_t, kv_t, s_t = q0.clone().requires_grad_(True), kv0.clone().requires_grad_(True), sink0.clone().requires_grad_(True)
+            out_r = _sparse_attn_reference(q_r, kv_r, s_r, topk, scale)
+            out_t = _sparse_attn_pytorch(q_t, kv_t, s_t, topk, scale)
+            assert torch.equal(out_t.detach(), out_r.detach()), f"grad-enabled forward mismatch for bsz={bsz}, dtype={dtype}"
+            (out_r * grad_out).sum().backward()
+            (out_t * grad_out).sum().backward()
+            atol = 1e-5 if dtype == torch.float32 else 2e-2
+            rtol = 1e-4 if dtype == torch.float32 else 2e-2
+            assert torch.isfinite(q_t.grad).all() and torch.isfinite(kv_t.grad).all() and torch.isfinite(s_t.grad).all()
+            assert torch.allclose(q_t.grad, q_r.grad, atol=atol, rtol=rtol), (
+                f"q.grad diff bsz={bsz} dtype={dtype}: max_abs={(q_t.grad - q_r.grad).abs().max().item()}"
+            )
+            assert torch.allclose(kv_t.grad, kv_r.grad, atol=atol, rtol=rtol), (
+                f"kv.grad diff bsz={bsz} dtype={dtype}: max_abs={(kv_t.grad - kv_r.grad).abs().max().item()}"
+            )
+            assert torch.allclose(s_t.grad, s_r.grad, atol=1e-5, rtol=1e-4), (
+                f"sink.grad diff bsz={bsz} dtype={dtype}: got={s_t.grad.tolist()} ref={s_r.grad.tolist()}"
+            )
+
+    # Planted-fault control: corrupting a valid index in chunk 2 must break parity.
+    g = torch.Generator().manual_seed(99)
+    q0 = torch.randn(1, seqlen, n_heads, head_dim, generator=g, dtype=torch.float32)
+    kv0 = torch.randn(1, kv_len, head_dim, generator=g, dtype=torch.float32)
+    sink0 = torch.randn(n_heads, generator=g, dtype=torch.float32)
+    topk = torch.randint(0, kv_len, (1, seqlen, k_sel), generator=g, dtype=torch.int32)
+    topk_bad = topk.clone()
+    topk_bad[0, _SPARSE_ATTN_Q_CHUNK + 1, 0] = (int(topk_bad[0, _SPARSE_ATTN_Q_CHUNK + 1, 0].item()) + 1) % kv_len
+    with torch.no_grad():
+        assert not torch.equal(
+            _sparse_attn_pytorch(q0, kv0, sink0, topk_bad, scale),
+            _sparse_attn_reference(q0, kv0, sink0, topk, scale),
+        )

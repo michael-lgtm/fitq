@@ -1353,11 +1353,13 @@ def estimate_hout_segment_terms(arch, *, blk: int = 16, experts: str = "off") ->
 
 def hout_offload_vram_headroom_bytes(*, hout_acc_bytes: int = 0, max_gram_dim: int = 0) -> int:
     """VRAM headroom ``hout`` backward needs beyond layer weights: base allocator/autograd
-    headroom + resident FP32 H_out accumulators + peak Gram scratch (``3 * g_dim^2 * 8``)."""
+    headroom + resident FP32 H_out accumulators + FP32 Gram workspace (``2 * g_dim^2 * 4``).
+    The post-backward FP64 Gram PSD fallback runs after the segment's layers are deleted, so
+    it does not overlap with resident layer weights."""
     from fitq.convert.families._common import DEFAULT_OFFLOAD_HEADROOM_BYTES
 
     g = max(0, int(max_gram_dim))
-    return int(DEFAULT_OFFLOAD_HEADROOM_BYTES) + max(0, int(hout_acc_bytes)) + (3 * g * g * 8)
+    return int(DEFAULT_OFFLOAD_HEADROOM_BYTES) + max(0, int(hout_acc_bytes)) + (2 * g * g * 4)
 
 
 def estimate_hout_segment_from_vram(
