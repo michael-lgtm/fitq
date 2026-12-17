@@ -34,7 +34,18 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import torch
 
-LINEAR_RE = r"(^|\.)(fc\d*|[a-z_]*proj[a-z_]*|w[123]|dense)\.weight$"
+LINEAR_RE = r"(^|\.)(fc\d*|[a-z_]*proj[a-z_]*|w[123]|wq_[ab]|wkv|wo_[ab]|dense)\.weight$"
+_EXPERT_PROJ_RE = re.compile(
+    r"^(?P<base>(?:.+\.)?experts)\.(?P<idx>\d+)\.(?P<proj>w1|w2|w3|gate_proj|up_proj|down_proj)\.weight$"
+)
+_EXPERT_PROJ_MAP = {
+    "w1": "gate",
+    "gate_proj": "gate",
+    "w3": "up",
+    "up_proj": "up",
+    "w2": "down",
+    "down_proj": "down",
+}
 PACKED_KINDS = ("t4", "t5", "t6")
 KINDS = ("plain8",) + PACKED_KINDS
 ROLE = "drafter"
@@ -273,6 +284,9 @@ def rounded(
     rots,
     layer: int,
     choice=None,
+    *,
+    sign_key: str | None = None,
+    emit_sign: bool = True,
 ):
     """(matrix record, sign record) of W [N, K]: rotated W U^T, rounded with H = I (no input statistics)."""
     import torch
@@ -284,10 +298,10 @@ def rounded(
             f"{name}: shape [{N}, {K}] is not a multiple of 16 (a plain / packed matrix needs it); "
             f"exclude it with --linear-re to store it exact"
         )
-    key = f"DRAFT.in.{name.removesuffix('.weight')}"
+    key = sign_key if sign_key is not None else f"DRAFT.in.{name.removesuffix('.weight')}"
     U = rots.get(key, K)
     si_key = key if U.b > 1 else None
-    sv = SignVector(key=key, neg=(U.signs < 0).cpu(), block=U.b) if U.b > 1 else None
+    sv = SignVector(key=key, neg=(U.signs < 0).cpu(), block=U.b) if (U.b > 1 and emit_sign) else None
     Wr = U.fwd(W.to(rots.device).double()).float()
     if kind in PACKED_KINDS:
         assert choice is not None
@@ -344,6 +358,57 @@ def source_record(model: Path, ck, prefix: str) -> dict:
     )
 
 
+def _collect_routed_experts(
+    names: list[str],
+    prefix: str,
+    rx: re.Pattern,
+) -> tuple[dict[str, list[dict[str, str]]], set[str]]:
+    """Group per-expert 2-D MoE triplets (gate/up/down) matched by ``rx`` for fused conversion."""
+    raw: dict[str, dict[int, dict[str, str]]] = {}
+    for k in names:
+        m = _EXPERT_PROJ_RE.match(k)
+        if not m:
+            continue
+        base = m.group("base")
+        idx = int(m.group("idx"))
+        role = _EXPERT_PROJ_MAP[m.group("proj")]
+        slot = raw.setdefault(base, {}).setdefault(idx, {})
+        if role in slot:
+            raise ValueError(f"{base}.{idx}: duplicate {role} projection ({slot[role]} vs {k})")
+        slot[role] = k
+
+    fused: dict[str, list[dict[str, str]]] = {}
+    consumed: set[str] = set()
+    for base in sorted(raw):
+        by_idx = raw[base]
+        all_keys = [k for slot in by_idx.values() for k in slot.values()]
+        matched = [bool(rx.search(k[len(prefix):])) for k in all_keys]
+        if not any(matched):
+            continue
+        if not all(matched):
+            skipped = sorted(k for k, ok in zip(all_keys, matched) if not ok)
+            raise ValueError(
+                f"{base}: --linear-re partially matches routed experts (excluded {skipped[:3]}); "
+                f"match all gate/up/down projections or exclude the whole group"
+            )
+        indices = sorted(by_idx)
+        if indices != list(range(len(indices))):
+            raise ValueError(
+                f"{base}: routed expert indices are not contiguous 0..{len(indices) - 1} "
+                f"(got {indices[:5]}..{indices[-1]})"
+            )
+        ordered: list[dict[str, str]] = []
+        for e in indices:
+            slot = by_idx[e]
+            missing = sorted({"gate", "up", "down"} - set(slot))
+            if missing:
+                raise ValueError(f"{base}.{e}: incomplete routed expert triplet (missing {', '.join(missing)})")
+            ordered.append(slot)
+            consumed.update(slot.values())
+        fused[base] = ordered
+    return fused, consumed
+
+
 def convert(
     model,
     target,
@@ -360,6 +425,7 @@ def convert(
     device: str = "auto",
     hot_vocab: str | Path | None = None,
     pin_target_weights: bool = False,
+    tp_safe: int = 1,
 ) -> dict:
     """Write a FITQ 1.0 drafter file ``out``; returns ``hxfile`` result dict."""
     import torch
@@ -368,8 +434,10 @@ def convert(
     from fitq.format import codes as _codes
     from fitq.format import container as hx
     from fitq.format.codes import CodeChoice, code_set, set_snapshot
-    from fitq.format.hadamard import Rotations
+    from fitq.format.hadamard import Rotations, validate_tp_safe
     from fitq.format.records import ExactTensor
+
+    tp_safe = validate_tp_safe(tp_safe)
 
     if linear == "plain6":
         raise SystemExit("--linear plain6 is retired in FITQ 1.0; use plain8, t4, t5 or t6")
@@ -445,8 +513,16 @@ def convert(
         if not names:
             raise SystemExit(f"{model}: no tensor under prefix {prefix!r}")
         rx = re.compile(linear_re)
+        fused_experts, expert_keys = _collect_routed_experts(names, prefix, rx)
         if prefix:
-            layer_prefix = prefix + "layers."
+            if (
+                fused_experts
+                and not any(k.startswith(prefix + "layers.") for k in names)
+                and any(re.match(rf"^{re.escape(prefix)}\d+\.", k) for k in names)
+            ):
+                layer_prefix = prefix
+            else:
+                layer_prefix = prefix + "layers."
             emb_name = prefix + "embed_tokens.weight"
             head_name = prefix + "lm_head.weight"
         else:
@@ -465,14 +541,27 @@ def convert(
                 if any(k == "language_model.lm_head.weight" for k in names)
                 else "lm_head.weight"
             )
-        file_names = hx.Names(layer_prefix, "mlp.experts", emb_name, head_name)
+        experts_mod = "mlp.experts"
+        if fused_experts:
+            lp_re = re.compile(rf"^{re.escape(layer_prefix)}\d+\.(.+)$")
+            mods = {m.group(1) for base in fused_experts if (m := lp_re.match(base))}
+            if len(mods) == 1:
+                experts_mod = next(iter(mods))
+        file_names = hx.Names(layer_prefix, experts_mod, emb_name, head_name)
         eff_rot_in_max = 1 if (rot_in_max is None and linear == "plain8") else rot_in_max
-        rots = Rotations(seed, dev, eff_rot_in_max, None)
+        rots = Rotations(seed, dev, eff_rot_in_max, None, tp_div=tp_safe)
         choice = CodeChoice(linear, effort=effort, snapshot=fmt) if linear in PACKED_KINDS else None
-        recs, nlin = [], 0
+        recs, nlin, nexact = [], 0, 0
         for k in names:
+            if k in expert_keys:
+                continue
             t = ck.get(k)
             if t.dim() == 2 and rx.search(k[len(prefix):]):
+                if t.shape[0] % 16 != 0 or t.shape[1] % 16 != 0:
+                    log(f"drafter: kept exact (shape not divisible by 16): {k} {list(t.shape)}")
+                    recs.append(ExactTensor(name=k, tensor=t, role=ROLE))
+                    nexact += 1
+                    continue
                 rec, sv = rounded(k, t.float(), linear, rots, file_names.layer_of(k), choice=choice)
                 recs.append(rec)
                 if sv is not None:
@@ -480,6 +569,50 @@ def convert(
                 nlin += 1
             else:
                 recs.append(ExactTensor(name=k, tensor=t, role=ROLE))
+                nexact += 1
+        for base, experts in fused_experts.items():
+            gu_sign_key = f"DRAFT.in.{base}.gate_up"
+            exp_shape: tuple[int, int] | None = None
+            for e, slot in enumerate(experts):
+                w_gate = ck.get(slot["gate"])
+                w_up = ck.get(slot["up"])
+                w_down = ck.get(slot["down"])
+                if w_gate.dim() != 2 or w_up.dim() != 2 or w_down.dim() != 2:
+                    raise ValueError(
+                        f"{base}.{e}: routed expert weights must be 2-D "
+                        f"(got gate={tuple(w_gate.shape)}, up={tuple(w_up.shape)}, down={tuple(w_down.shape)})"
+                    )
+                I, D = int(w_gate.shape[0]), int(w_gate.shape[1])
+                if tuple(w_up.shape) != (I, D) or tuple(w_down.shape) != (D, I):
+                    raise ValueError(
+                        f"{base}.{e}: routed expert shape mismatch "
+                        f"(gate={tuple(w_gate.shape)}, up={tuple(w_up.shape)}, down={tuple(w_down.shape)})"
+                    )
+                if exp_shape is None:
+                    if I % 16 or D % 16:
+                        raise ValueError(f"{base}.{e}: routed expert shape [{I}, {D}] must be a multiple of 16")
+                    exp_shape = (I, D)
+                elif (I, D) != exp_shape:
+                    raise ValueError(f"{base}.{e}: routed expert shape [{I}, {D}] != layer shape {list(exp_shape)}")
+                gu_name = f"{base}.{e}.gate_up"
+                dn_name = f"{base}.{e}.down"
+                layer_id = file_names.layer_of(gu_name)
+                w_gu = torch.cat([w_gate.float(), w_up.float()], dim=0)
+                del w_gate, w_up
+                rec_gu, sv_gu = rounded(
+                    gu_name, w_gu, linear, rots, layer_id, choice=choice,
+                    sign_key=gu_sign_key, emit_sign=(e == 0),
+                )
+                del w_gu
+                recs.append(rec_gu)
+                if sv_gu is not None:
+                    recs.append(sv_gu)
+                rec_dn, sv_dn = rounded(dn_name, w_down.float(), linear, rots, layer_id, choice=choice)
+                del w_down
+                recs.append(rec_dn)
+                if sv_dn is not None:
+                    recs.append(sv_dn)
+                nlin += 2
         if not nlin:
             raise SystemExit(
                 f"--linear-re {linear_re!r} matches no 2-D tensor under {prefix!r}: nothing would be rounded"
@@ -489,6 +622,8 @@ def convert(
         drafter_meta = dict(target=ident, source=src_rec, linear=linear, linear_re=linear_re, statistics=None)
         if choice is not None:
             drafter_meta["effort"] = choice.effort
+        if tp_safe > 1:
+            drafter_meta["tp_safe"] = tp_safe
         if hv_meta is not None:
             drafter_meta["hot_vocab"] = hv_meta
         meta = dict(
@@ -514,7 +649,7 @@ def convert(
         tgt_meta = meta["drafter"]["target"]
         pin_note = f" weights_sha256={tgt_meta['weights_sha256'][:16]}" if "weights_sha256" in tgt_meta else " (generic)"
         log(
-            f"drafter: {len(names)} tensors ({nlin} {linear}, {len(names) - nlin} exact{hv_note}) -> {out} "
+            f"drafter: {nlin + nexact} tensors ({nlin} {linear}, {nexact} exact{hv_note}) -> {out} "
             f"({res['file_bytes']} bytes), for target {tgt_meta['model_type']} "
             f"config_sha256={tgt_meta['config_sha256'][:16]}{pin_note}"
         )
@@ -546,6 +681,12 @@ def parser() -> argparse.ArgumentParser:
         default=None,
         help="cap input Hadamard block size (default: 1 unrotated for plain8; largest power-of-2 divisor of K for t4/t5/t6)",
     )
+    g_adv.add_argument(
+        "--tp-safe",
+        type=int,
+        default=1,
+        help="cap column-sharded input Hadamard blocks to divide K // N (default: 1)",
+    )
     g_adv.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     g_adv.add_argument(
         "--pin-target-weights",
@@ -563,6 +704,7 @@ def main(argv=None) -> int:
         convert(
             a.model, a.target, a.out, a.linear, a.prefix, a.linear_re, a.seed, a.rot_in_max, a.format,
             effort=a.effort, device=a.device, hot_vocab=a.hot_vocab, pin_target_weights=a.pin_target_weights,
+            tp_safe=a.tp_safe,
         )
     except (FileNotFoundError, ValueError, re.error, HxFormatError, BlockFPError, OSError) as exc:
         print(f"fitq drafter: {exc}", file=sys.stderr)
