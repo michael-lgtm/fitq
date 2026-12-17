@@ -1440,6 +1440,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--max-host-ram", default=None, metavar="SIZE", help="Optional host RAM ceiling (e.g. 64G) capping stream RAM budget")
     p.add_argument("--single-node", action="store_true",
                    help="Probe row-parallel inputs with uncapped wide Hadamard blocks (default caps cut inputs at 128)")
+    p.add_argument("--tp-safe", type=int, default=1, metavar="N",
+                   help="Cap TP-cut input Hadamard blocks for TP=N (default: 1)")
     return p
 
 
@@ -1470,7 +1472,8 @@ def main(argv: list[str] | None = None) -> int:
             expert_source=a.expert_source,
             max_host_ram_bytes=(_parse_byte_size(a.max_host_ram) if a.max_host_ram else None),
             sensitivity_mode=a.sensitivity_mode, probe_pair=a.probe_pair,
-            rot_in_sharded_max=(None if getattr(a, "single_node", False) else 128), tp_safe=1,
+            rot_in_sharded_max=(None if getattr(a, "single_node", False) else 128),
+            tp_safe=int(getattr(a, "tp_safe", 1) or 1),
         )
     except (AutoSensitivityError, automap.AutoMapError, ValueError, FileNotFoundError) as e:
         print(f"fitq auto_sensitivity: {e}", file=sys.stderr)

@@ -696,7 +696,8 @@ def assemble_and_write(
                 hout=state["hout"], seeds={"rotation": a.seed, "hout_labels": a.hout_seed},
                 rotation={"rht": True, "had_block_in": a.rot_in_max, "had_block_out": a.rot_out_max,
                           **({"had_block_in_sharded": int(a.rot_in_sharded_max)}
-                             if getattr(a, "rot_in_sharded_max", None) is not None else {})},
+                             if getattr(a, "rot_in_sharded_max", None) is not None else {}),
+                          **({"tp_safe": int(a.tp_safe)} if getattr(a, "tp_safe", 1) > 1 else {})},
                 stats=stats, num_experts=st.value(arch.tc, "num_experts"),
                 experts_per_token=st.value(arch.tc, "experts_per_token"),
                 activation_route="a8",   # SPEC §9.2: A8 arithmetic; engines may run A16

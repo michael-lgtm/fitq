@@ -156,3 +156,114 @@ def test_round_experts_refuses_mismatched_fused_rot_out_planted_fault():
             ex, 0, "layers.0.", "L0", "", calls, None, ctx, lambda _m: None,
             tap_chunk=2,
         )
+
+
+def test_deepseek_v41_n2304_plan_and_quantize_cli_tp_safe_4(tmp_path):
+    """DeepSeek-V4.1 (moe_intermediate_size=2304) gets native_tp=[1,2] by default and [1,2,4] with --tp-safe 4."""
+    import json
+    from fitq import plan as plan_mod, quantize as quant_mod
+    from fitq.convert.cli_args import DEFAULTS, FIXED, parser as conv_parser, recipe_of
+    from fitq.format.codes import CodeChoice, default_code
+    from tests.test_deepseek_v41_family import _write_st_header_only
+
+    d = tmp_path / "dsv41_tp4"
+    d.mkdir()
+    cfg = {
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "model_type": "deepseek_v41",
+        "quantization_config": {"quant_method": "fp8", "weight_block_size": [32, 32], "scale_fmt": "ue8m0", "expert_dtype": "fp4"},
+        "text_config": {
+            "model_type": "deepseek_v41_text",
+            "vocab_size": 129280,
+            "hidden_size": 5120,
+            "moe_intermediate_size": 2304,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 1,
+            "head_dim": 512,
+            "qk_rope_head_dim": 64,
+            "q_lora_rank": 1280,
+            "o_lora_rank": 1024,
+            "o_groups": 8,
+            "n_routed_experts": 4,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 2,
+            "kv_source_layer_ids": [1],
+            "index_source_layer_ids": [1],
+            "index_head_dim": 128,
+            "hc_mult": 4,
+            "engram_layer_ids": [],
+        },
+    }
+    (d / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    hdr = {
+        "embed.weight": ([129280, 5120], "BF16"),
+        "norm.weight": ([5120], "BF16"),
+        "head.weight": ([129280, 5120], "BF16"),
+    }
+    for l in range(2):
+        p = f"layers.{l}."
+        hdr[p + "attn_norm.weight"] = ([5120], "BF16")
+        hdr[p + "ffn_norm.weight"] = ([5120], "BF16")
+        hdr[p + "attn.wq_a.weight"] = ([1280, 5120], "F8_E4M3")
+        hdr[p + "attn.wq_b.weight"] = ([32768, 1280], "F8_E4M3")
+        hdr[p + "attn.wkv.weight"] = ([512, 5120], "F8_E4M3")
+        hdr[p + "attn.wo_a.weight"] = ([8192, 4096], "F8_E4M3")
+        hdr[p + "attn.wo_b.weight"] = ([5120, 8192], "F8_E4M3")
+        hdr[p + "ffn.gate.weight"] = ([4, 5120], "BF16")
+        hdr[p + "ffn.shared_experts.w1.weight"] = ([2304, 5120], "F8_E4M3")
+        hdr[p + "ffn.shared_experts.w1.scale"] = ([72, 160], "F8_E8M0")
+        hdr[p + "ffn.shared_experts.w2.weight"] = ([5120, 2304], "F8_E4M3")
+        hdr[p + "ffn.shared_experts.w2.scale"] = ([160, 72], "F8_E8M0")
+        hdr[p + "ffn.shared_experts.w3.weight"] = ([2304, 5120], "F8_E4M3")
+        hdr[p + "ffn.shared_experts.w3.scale"] = ([72, 160], "F8_E8M0")
+        for e in range(4):
+            hdr[p + f"ffn.experts.{e}.w1.weight"] = ([2304, 2560], "I8")
+            hdr[p + f"ffn.experts.{e}.w1.scale"] = ([2304, 160], "F8_E8M0")
+            hdr[p + f"ffn.experts.{e}.w2.weight"] = ([5120, 1152], "I8")
+            hdr[p + f"ffn.experts.{e}.w2.scale"] = ([5120, 72], "F8_E8M0")
+            hdr[p + f"ffn.experts.{e}.w3.weight"] = ([2304, 2560], "I8")
+            hdr[p + f"ffn.experts.{e}.w3.scale"] = ([2304, 160], "F8_E8M0")
+    _write_st_header_only(d / "model.safetensors", hdr)
+
+    p_def = plan_mod.compute_plan(d, plan_mod.parse_targeting_options(
+        plan_mod.parser().parse_args(["--model", str(d), "--bpw", "3.0", "--allow-lowbit"])
+    ))
+    assert p_def["summary"]["native_tp"] == [1, 2]
+
+    p_tp4 = plan_mod.compute_plan(d, plan_mod.parse_targeting_options(
+        plan_mod.parser().parse_args(["--model", str(d), "--bpw", "3.0", "--allow-lowbit", "--tp-safe", "4"])
+    ))
+    assert p_tp4["summary"]["tp_safe"] == 4
+    assert p_tp4["summary"]["native_tp"] == [1, 2, 4]
+    assert "--tp-safe 4" in plan_mod.format_plan_table(p_tp4)
+
+    # quantize.build_plan propagates --tp-safe 4 to both sensitivity and convert stages
+    calib_dir = tmp_path / "calib"
+    calib_dir.mkdir()
+    ids = torch.randint(0, 64, (2, 16), dtype=torch.int64)
+    torch.save(ids, calib_dir / "tokens.pt")
+    (calib_dir / "manifest.json").write_text(
+        json.dumps({"format": "fitq-calib-ingest/1", "rows": 2, "base_rows": 2, "seq_len": 16}),
+        encoding="utf-8",
+    )
+    q_args = quant_mod.parser().parse_args([
+        "--model", str(d), "--bpw", "3.0", "--allow-lowbit", "--tp-safe", "4",
+        "--text", str(calib_dir), "--out", str(tmp_path / "out"), "--dry-run",
+    ])
+    q_plan, _ = quant_mod._build_plan_with_automap(q_args)
+    assert q_plan["tp_safe"] == 4
+    by_name = {st["name"]: st["argv"] for st in q_plan["stages"]}
+    assert ["--tp-safe", "4"] == [by_name["convert"][i] for i in (by_name["convert"].index("--tp-safe"), by_name["convert"].index("--tp-safe") + 1)]
+    assert ["--tp-safe", "4"] == [by_name["sensitivity"][i] for i in (by_name["sensitivity"].index("--tp-safe"), by_name["sensitivity"].index("--tp-safe") + 1)]
+
+    # driver recipe_of records tp_safe=4 in recipe and deviations
+    a_tp4 = conv_parser().parse_args([
+        "--model", str(d), "--text", str(calib_dir), "--out", str(tmp_path / "out"),
+        "--bits", "3", "--tp-safe", "4",
+    ])
+    for fk in FIXED:
+        setattr(a_tp4, fk, DEFAULTS[fk])
+    rec_tp4 = recipe_of(a_tp4, CodeChoice(default_code(3), None, None, "auto"))
+    assert rec_tp4["tp_safe"] == 4
+    assert rec_tp4["deviations"]["tp_safe"] == 4

@@ -79,15 +79,17 @@ def test_native_tp_compatibility_under_universal_default():
 
 def test_cli_and_plan_default_and_single_node_opt_in():
     assert DEFAULTS["rot_in_sharded_max"] == 128
-    # Removed legacy CLI flags (--tp-safe / --rot-in-sharded-max) must be refused cleanly
+    # Removed legacy --rot-in-sharded-max flag must stay refused; invalid --tp-safe 0 must be refused
     for p_fn, base in (
         (plan_parser, ["--model", "/tmp/m", "--bpw", "3.5"]),
         (conv_parser, ["--model", "/tmp/m", "--text", "/tmp/t", "--out", "/tmp/o", "--bits", "4"]),
     ):
         with pytest.raises(SystemExit):
-            p_fn().parse_args([*base, "--tp-safe", "2"])
+            p_fn().parse_args([*base, "--tp-safe", "0"])
         with pytest.raises(SystemExit):
             p_fn().parse_args([*base, "--rot-in-sharded-max", "64"])
+        parsed_tp4 = p_fn().parse_args([*base, "--tp-safe", "4"])
+        assert parsed_tp4.tp_safe == 4
 
     # Plan default -> universal TP (rot_in_sharded_max=128)
     pa_def = plan_parser().parse_args(["--model", "/tmp/m", "--bpw", "3.5"])

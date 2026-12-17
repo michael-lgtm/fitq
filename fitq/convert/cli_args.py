@@ -196,6 +196,9 @@ def parser():
     p.add_argument("--single-node", action="store_true",
                    help="opt-in wide input Hadamard blocks on row-parallel inputs (o_proj, out_proj, down_proj, down) "
                         "for 1-2 node deployments (default caps cut inputs at 128 for out-of-the-box multi-node TP)")
+    p.add_argument("--tp-safe", type=_positive_int_arg, default=1, metavar="N",
+                   help="cap TP-cut input and output Hadamard blocks so TP=N shards never cross a Hadamard block "
+                        "boundary (any integer N >= 1, default 1)")
     p.add_argument("--rot-out-max", type=int, default=DEFAULTS["rot_out_max"],
                    help="cap of the output Hadamard block size (default: 128; MoE experts require 128)")
     p.add_argument("--rounding", default=DEFAULTS["rounding"], choices=["twosided", "onesided"],
@@ -540,6 +543,8 @@ def recipe_of(a, choice, st=None) -> dict:
     dev = {}
     if getattr(a, "single_node", False):
         dev["single_node"] = True
+    if getattr(a, "tp_safe", 1) != 1:
+        r["tp_safe"] = dev["tp_safe"] = int(a.tp_safe)
     if getattr(a, "format", "0.1") != "0.1":   # recorded only for 0.2/1.0 files (0.1 files keep their recipe keys)
         r["format"] = dev["format"] = a.format
     for k, v in defaults.items():

@@ -111,6 +111,9 @@ def add_targeting_arguments(
     g_adv.add_argument("--single-node", action="store_true",
                        help="Opt-in wide input Hadamard blocks on row-parallel inputs (o_proj, out_proj, down_proj, down) "
                             "for 1-2 node deployments (default caps cut inputs at 128 for out-of-the-box multi-node TP)")
+    g_adv.add_argument("--tp-safe", type=_positive_int_arg, default=1, metavar="N",
+                       help="Cap TP-cut input and output Hadamard blocks so TP=N shards never cross a Hadamard block "
+                            "boundary (e.g. --tp-safe 4 for 2304-wide experts where 2304/4=576; default: 1)")
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
                        help="Measured sensitivity KL damage table file or directory (auto-enables sensitivity allocation)")
     g_adv.add_argument("--sensitivity-mode", choices=list(SENSITIVITY_MODES), default=DEFAULT_SENSITIVITY_MODE,
@@ -173,7 +176,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     users = int(a.users)
     single_node = bool(getattr(a, "single_node", False))
     rot_in_sharded_max = None if single_node else DEFAULT_SHARDED_ROT_IN_MAX
-    tp_safe = 1
+    tp_safe = validate_tp_safe(int(getattr(a, "tp_safe", 1) or 1))
     quality_explicit = a.quality is not None
     eff_quality = str(a.quality) if quality_explicit else "max"
 
@@ -418,6 +421,8 @@ def format_plan_table(plan: dict) -> str:
             )
         lines.append(f"  VLLM_PP_LAYER_PARTITION={s['vllm_pp_layer_partition']}")
     tp_mode = "--single-node (uncapped)" if s.get("rot_in_sharded_max") is None else f"default multi-node (cut rot_in<={s['rot_in_sharded_max']})"
+    if int(s.get("tp_safe", 1) or 1) > 1:
+        tp_mode = f"{tp_mode}, --tp-safe {int(s['tp_safe'])}"
     lines.extend([
         "-" * 74,
         f"  {'Native TP compatibility:':30s} {tp_str}  ({tp_mode})",

@@ -449,14 +449,15 @@ def main(argv=None):
     if base_vm is not None:
         n_act, n_tot = int(base_vm.sum().item()), int(base_vm.numel())
         log(f"valid_mask: {100.0 * n_act / max(1, n_tot):.1f}% active tokens ({n_act:,}/{n_tot:,}, padded {n_tot - n_act:,}) across {calib_n} base rows")
-    from fitq.format.hadamard import DEFAULT_SHARDED_ROT_IN_MAX, validate_rot_in_sharded_max
+    from fitq.format.hadamard import DEFAULT_SHARDED_ROT_IN_MAX, validate_rot_in_sharded_max, validate_tp_safe
     if getattr(a, "single_node", False):
         a.rot_in_sharded_max = None
     else:
         a.rot_in_sharded_max = validate_rot_in_sharded_max(getattr(a, "rot_in_sharded_max", DEFAULT_SHARDED_ROT_IN_MAX))
+    a.tp_safe = validate_tp_safe(int(getattr(a, "tp_safe", 1) or 1))
     rots = Rotations(
         a.seed, dev, a.rot_in_max, a.rot_out_max,
-        tp_div=1, tp_spec=st.caps.tp_spec,
+        tp_div=a.tp_safe, tp_spec=st.caps.tp_spec,
         max_block_in_sharded=a.rot_in_sharded_max,
     )
 
