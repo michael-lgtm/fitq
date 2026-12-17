@@ -61,12 +61,12 @@ def _write_fake_shard(
         "rows_sha256": ids_sha256(ids_slice),
         "files": files,
         "row0": row0,
-        "commit": "deadbeef",
-        "seconds": 12.5,
-        "labels": 1,
+        "commit": "pkg-deadbeef",
+        "seconds": {"fwd": [1.5, 2.0], "head": [0.4], "mtp": [], "bwd": [2.5, 3.0]},
+        "labels": {"trunk": "sampled"},
         "arithmetic": "split",
-        "arith": "split",
-        "code_sha256": "0" * 64,
+        "arith": {"experts": "off", "sums": "split"},
+        "code_sha256": {"hout": "0" * 64},
         "kl_mask_sha256": _kl_mask_sha256(kl_slice),
         "signature": sig,
     }
@@ -149,10 +149,31 @@ def test_partial_wave_fold_then_final_merge_is_bit_exact(tmp_path: Path):
         valid_mask=valid_mask[0:16],
         row0=0,
     )
-    # Every wave-0 shard .pt file must now be stubbed.
+    # Every wave-0 shard .pt file must now be stubbed, and dict-of-lists seconds aggregated.
     for sdir in fold_shards[:4]:
         for fname in ("layer000.pt", "layer001.pt"):
             assert _is_stub(sdir / fname), f"expected consumed stub at {sdir / fname}"
+    man_w0 = json.loads((wave0_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert isinstance(man_w0["seconds"], dict) and len(man_w0["seconds"]["fwd"]) == 8
+
+    # Half-folded resume test: deleting wave0 manifest.json (while layer*.pt + follow.json
+    # and stubbed source shards + manifests remain) must reconstruct manifest.json cleanly.
+    (wave0_dir / "manifest.json").unlink()
+    merge_follow(
+        fold_shards[:4],
+        wave0_dir,
+        ids[0:16],
+        text,
+        seed=seed,
+        log=lambda _m: None,
+        consume=True,
+        poll_sec=0.01,
+        procs=1,
+        kl_mask=kl_mask[0:16],
+        valid_mask=valid_mask[0:16],
+        row0=0,
+    )
+    assert (wave0_dir / "manifest.json").is_file()
 
     # Final merge across [hout_wave_0, shards 4..7] with consume=True.
     out_fold = tmp_path / "fold" / "hout"
