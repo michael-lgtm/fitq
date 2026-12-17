@@ -73,6 +73,11 @@ def main():
         expert_source=a.expert_source,
         tap_chunk=0,
     )
+    from fitq.budget.memory import estimate_hout_segment_terms, hout_offload_vram_headroom_bytes
+    _, _hout_acc_b, _max_g = estimate_hout_segment_terms(arch, blk=hout.BLK, experts=str(a.experts))
+    arch.offload_vram_headroom_bytes = hout_offload_vram_headroom_bytes(
+        hout_acc_bytes=_hout_acc_b, max_gram_dim=_max_g,
+    )
     ids = torch.load(a.ids, map_location="cpu")
     text = json.loads(Path(a.text_json).read_text())
     from fitq.convert.sources import load_valid_mask

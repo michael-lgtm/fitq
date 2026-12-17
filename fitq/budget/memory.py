@@ -1351,6 +1351,15 @@ def estimate_hout_segment_terms(arch, *, blk: int = 16, experts: str = "off") ->
     return layer_bytes, hout_acc_bytes, max_gram_dim
 
 
+def hout_offload_vram_headroom_bytes(*, hout_acc_bytes: int = 0, max_gram_dim: int = 0) -> int:
+    """VRAM headroom ``hout`` backward needs beyond layer weights: base allocator/autograd
+    headroom + resident FP32 H_out accumulators + peak Gram scratch (``3 * g_dim^2 * 8``)."""
+    from fitq.convert.families._common import DEFAULT_OFFLOAD_HEADROOM_BYTES
+
+    g = max(0, int(max_gram_dim))
+    return int(DEFAULT_OFFLOAD_HEADROOM_BYTES) + max(0, int(hout_acc_bytes)) + (3 * g * g * 8)
+
+
 def estimate_hout_segment_from_vram(
     n_layers: int,
     free_vram_bytes: int,

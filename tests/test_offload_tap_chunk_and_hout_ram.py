@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import torch
 
-from fitq.budget.memory import estimate_hout_segment_terms
+from fitq.budget.memory import estimate_hout_segment_terms, hout_offload_vram_headroom_bytes
 from fitq.convert.families.base import FamilyAdapter
 from fitq.quantize import _build_hout_waves_plan
 
@@ -172,22 +172,60 @@ def test_build_hout_waves_plan_honors_max_host_ram_when_offloading(tmp_path: Pat
         max_host_ram_bytes=96 << 30,
         is_moe=True,
     )
-    # 25.3 GiB BF16 layer on 61.86 GiB free VRAM: fits on GPU -> all 4 GPUs run in parallel.
+    # 25.3 GiB BF16 layer on 61.86 GiB free VRAM with small Gram dim (e.g. 4096): fits on GPU -> 4 GPUs.
     plan_gpu = _build_hout_waves_plan(
         **common,
         max_layer_params=int(13.6e9),
         offload_mode="auto",
+        max_gram_dim=4096,
         free_vram_bytes_override=int(61.86 * (1 << 30)),
     )
     assert plan_gpu is not None
     assert len(plan_gpu["waves"][0]) == 4
     assert plan_gpu["wave_plan_params"]["max_host_ram_bytes"] == 96 << 30
+    assert plan_gpu["wave_plan_params"]["max_gram_dim"] == 4096
+
+    # DeepSeek-V4.1 (25.3 GiB layer, max_gram_dim=32768) on 61.86 GiB free VRAM:
+    # hout backward headroom (10 + 4.4 + 24 = 38.4 GiB) triggers CPU expert offload -> capped to 2 GPUs under 96 GiB.
+    plan_dsv41_64g = _build_hout_waves_plan(
+        **common,
+        max_layer_params=int(13.6e9),
+        offload_mode="auto",
+        max_gram_dim=32768,
+        free_vram_bytes_override=int(61.86 * (1 << 30)),
+    )
+    assert plan_dsv41_64g is not None
+    assert len(plan_dsv41_64g["waves"][0]) == 2
+
+    # Same DeepSeek-V4.1 on 80 GiB GPU (78 GiB free): fits on GPU even in hout backward -> all 4 GPUs.
+    plan_dsv41_80g = _build_hout_waves_plan(
+        **common,
+        max_layer_params=int(13.6e9),
+        offload_mode="auto",
+        max_gram_dim=32768,
+        free_vram_bytes_override=int(78.0 * (1 << 30)),
+    )
+    assert plan_dsv41_80g is not None
+    assert len(plan_dsv41_80g["waves"][0]) == 4
+
+    # Direct check of hout_offload_vram_headroom_bytes on _FakeArch (64 GiB vs 80 GiB).
+    hdr_dsv41 = hout_offload_vram_headroom_bytes(hout_acc_bytes=int(6.94 * (1 << 30)), max_gram_dim=32768)
+    raw = _dsv41_layer_raw()
+    arch_64g = _FakeArch(int(61.86 * (1 << 30)), tap_chunk=0)
+    arch_64g.offload_vram_headroom_bytes = hdr_dsv41
+    off_64, chk_64 = arch_64g._plan_layer_offload(raw, "layer 39")
+    assert len(off_64) == 2 and chk_64 is not None and chk_64 > 0
+    arch_80g = _FakeArch(int(78.0 * (1 << 30)), tap_chunk=0)
+    arch_80g.offload_vram_headroom_bytes = hdr_dsv41
+    off_80, chk_80 = arch_80g._plan_layer_offload(raw, "layer 39")
+    assert off_80 == set() and chk_80 is None
 
     # Forced CPU offload (--offload-experts always) with 96 GiB cap: 31.3 GiB/shard -> capped to 2.
     plan_forced = _build_hout_waves_plan(
         **common,
         max_layer_params=int(13.6e9),
         offload_mode="always",
+        max_gram_dim=4096,
         free_vram_bytes_override=int(61.86 * (1 << 30)),
     )
     assert plan_forced is not None
@@ -198,6 +236,7 @@ def test_build_hout_waves_plan_honors_max_host_ram_when_offloading(tmp_path: Pat
         **common,
         max_layer_params=int(29.5e9),
         offload_mode="auto",
+        max_gram_dim=4096,
         free_vram_bytes_override=int(61.86 * (1 << 30)),
     )
     assert plan_huge is not None
