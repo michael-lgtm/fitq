@@ -415,6 +415,26 @@ def _merge_files(out: Path, jobs: list, procs: int, done) -> None:
             raise
 
 
+def _merge_seconds(mans: list[dict]):
+    """Aggregate manifest ``seconds`` across blocks (handles both real dict-of-lists and scalar float)."""
+    vals = [m.get("seconds") for m in mans if m.get("seconds") is not None]
+    if not vals:
+        return 0.0
+    if all(isinstance(v, dict) for v in vals):
+        keys: list[str] = []
+        for v in vals:
+            for k in v:
+                if k not in keys:
+                    keys.append(k)
+        return {
+            k: [x for v in vals for x in (v.get(k) if isinstance(v.get(k), list) else ([v[k]] if k in v and v[k] is not None else []))]
+            for k in keys
+        }
+    if all(isinstance(v, (int, float)) for v in vals):
+        return round(sum(float(v) for v in vals), 2)
+    return vals
+
+
 def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text: dict, seed: int, labels: int,
                      kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
                      row0: int = 0) -> None:
@@ -424,7 +444,7 @@ def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text
     man = dict(builder=BUILDER, version=VERSION, model=mans[0]["model"], text=dict(text), rows=N, seq_len=S, seed=seed,
                rows_sha256=ids_sha256(ids), files=files, row0=int(row0),
                commit=mans[0].get("commit", ""),
-               seconds=round(sum(float(m.get("seconds", 0.0)) for m in mans), 2),
+               seconds=_merge_seconds(mans),
                blocks=[{"row0": m.get("row0", 0), "rows": m["rows"], "files": m["files"],
                         "commit": m.get("commit", ""), "seconds": m.get("seconds", 0.0)} for m in mans],
                labels=mans[0]["labels"], arithmetic=mans[0]["arithmetic"] + "; blocks summed in order (merge)",
