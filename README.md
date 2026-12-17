@@ -245,6 +245,9 @@ fitq eval-compare ./eval_a.json ./eval_b.json
 
 # Convert a standalone speculative drafter (defaults to unrotated plain8; pairs generically across quant tiers)
 fitq drafter --model /path/to/DFlash2 --target ./Qwen3-8B-FITQ-4.0bpw --out ./DFlash2-FITQ
+
+# Extract and quantize a built-in MoE/MLA drafter prefix (e.g. DeepSeek-V4.1 mtp.* DSpark) with TP-safe rotations
+fitq drafter --model /path/to/Base-Model --prefix mtp. --target ./Base-Model-FITQ --out ./drafter.fitq --linear t4 --tp-safe 4
 ```
 
 For full guidance on quality tiers, calibration corpora, hardware requirements, and converting unfamiliar or newly released architectures, see [`docs/CONVERTING.md`](docs/CONVERTING.md).

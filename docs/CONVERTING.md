@@ -266,11 +266,22 @@ fitq drafter \
   --linear t6 \
   --out ./My-Model-DFlash2-FITQ-6.00bpw
 
-# Verify the drafter folder too
+# Convert a built-in MoE/MLA drafter prefix (e.g. DeepSeek-V4.1 mtp.* DSpark) with TP4-safe rotations
+fitq drafter \
+  --model /models/DeepSeek-V4.1-Flash \
+  --prefix mtp. \
+  --target ./DeepSeek-V4.1-Flash-FITQ \
+  --linear t4 \
+  --tp-safe 4 \
+  --out ./drafter.fitq
+
+# Verify the drafter folder or standalone file too
 fitq verify ./My-Model-DFlash2-FITQ-6.00bpw
 ```
 
 - `--linear` supports `plain8` *(default, unrotated — best acceptance rate)*, `t6`, `t5`, or `t4`.
+- Built-in MoE/MLA prefixes (`--prefix mtp.`) automatically quantize MLA attention linears (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`), fuse per-expert routed MoE triplets (`w1`/`w3`/`w2` or `gate_proj`/`up_proj`/`down_proj`) into `gate_up` (with one shared per-layer input sign vector) and `down`, keep non-16-aligned scalar heads (such as `[1, D+r]` confidence projections) `exact`, and preserve routers/norms `exact`.
+- Pass `--tp-safe N` (e.g. `--tp-safe 4`) to cap column-sharded input Hadamard blocks (`wo_b`, `w2`, `down`, `o_proj`, `down_proj`) so they divide `K // N` cleanly across `TP=N` ranks while keeping wide blocks on replicated inputs.
 - Pass `--pin-target-weights` only if you want to lock the drafter to one specific target `.fitq` file's `weights_sha256`.
 
 ---
