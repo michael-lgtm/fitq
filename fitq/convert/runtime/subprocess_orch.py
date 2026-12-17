@@ -512,6 +512,51 @@ def run_parallel_clean(
     return int(_run(mod, merge_clean_argv, extra_env=extra_env))
 
 
+def _replace_merge_argv(
+    argv: list[str],
+    new_inputs: list[str],
+    *,
+    out_dir: Path | None = None,
+    row_range: str | None = None,
+    merge_procs: int | None = None,
+) -> list[str]:
+    """Return ``merge_argv`` with its ``--merge`` input list replaced (and optional ``--out`` / ``--row-range`` / ``--merge-procs``)."""
+    out = list(argv)
+    if "--merge" in out:
+        m0 = out.index("--merge") + 1
+        m1 = m0
+        while m1 < len(out) and not str(out[m1]).startswith("-"):
+            m1 += 1
+        out = [*out[:m0], *[str(x) for x in new_inputs], *out[m1:]]
+    if out_dir is not None:
+        out = _rewrite_flag_value(out, "--out", str(out_dir))
+    if row_range is not None:
+        out = _rewrite_flag_value(out, "--row-range", str(row_range))
+    if merge_procs is not None:
+        out = _rewrite_flag_value(out, "--merge-procs", str(int(merge_procs)))
+    return out
+
+
+def _wave_row_range(wave_shards: list[dict[str, Any]]) -> str | None:
+    """Return contiguous ``r0:r1`` covering ``wave_shards`` or ``None`` if unavailable/non-contiguous."""
+    spans: list[tuple[int, int]] = []
+    for sh in wave_shards:
+        rr = sh.get("row_range")
+        if not rr or ":" not in str(rr):
+            return None
+        try:
+            a, b = (int(x) for x in str(rr).split(":", 1))
+        except ValueError:
+            return None
+        spans.append((a, b))
+    if not spans:
+        return None
+    for (_, prev_b), (cur_a, _) in zip(spans, spans[1:]):
+        if prev_b != cur_a:
+            return None
+    return f"{spans[0][0]}:{spans[-1][1]}"
+
+
 def run_parallel_shard_merge(
     stage: dict[str, Any], *, extra_env: dict[str, str] | None = None,
     keep_work: bool = False, error_cls: type[Exception] = ValueError,
@@ -612,15 +657,44 @@ def run_parallel_shard_merge(
                 return rc_clean
 
         has_follow_state = bool(is_hout and merge_out_dir is not None and (merge_out_dir / "follow.json").is_file())
+        can_wave_fold = bool(
+            is_hout and len(waves) > 1 and not keep_work and "--merge" in merge_argv
+            and merge_out_dir is not None
+            and all(sh.get("out") and _wave_row_range(ws) is not None for ws in waves for sh in ws)
+        )
         merge_mode = (
             MergeMode.FOLLOW_CONSUME
-            if (has_follow_state or (is_hout and len(waves) == 1 and len(waves[0]) > 1 and not keep_work
-                                     and "--merge" in merge_argv and all(sh.get("out") for sh in waves[0])))
+            if (
+                has_follow_state
+                or can_wave_fold
+                or (is_hout and len(waves) == 1 and len(waves[0]) > 1 and not keep_work
+                    and "--merge" in merge_argv and all(sh.get("out") for sh in waves[0]))
+            )
             else MergeMode.BATCH
         )
         follow_proc: subprocess.Popen | None = None
+        folded_merge_inputs: list[str] = []
+        wave_fold_dirs: list[Path] = []
+        eff_merge_argv = list(merge_argv)
 
         for w_idx, wave_shards in enumerate(waves):
+            is_last_wave = (w_idx == len(waves) - 1)
+            wave_fold_dir: Path | None = None
+            if can_wave_fold and not is_last_wave and len(wave_shards) > 1:
+                assert merge_out_dir is not None
+                wave_fold_dir = merge_out_dir.parent / f"hout_wave_{w_idx}"
+                wave_fold_dirs.append(wave_fold_dir)
+                if has_valid_hout_manifest(wave_fold_dir):
+                    for sh in wave_shards:
+                        if sh.get("out") and (s_p := Path(sh["out"])).is_dir():
+                            shutil.rmtree(s_p, ignore_errors=True)
+                    folded_merge_inputs.append(str(wave_fold_dir))
+                    print(f"[fitq quantize] stage={stage['name']} wave={w_idx + 1}/{len(waves)} already folded -> {wave_fold_dir} (skipping)", flush=True)
+                    continue
+            if can_wave_fold and is_last_wave:
+                eff_merge_argv = _replace_merge_argv(
+                    merge_argv, [*folded_merge_inputs, *(str(sh["out"]) for sh in wave_shards)]
+                )
             left_min = None if deadline is None else (deadline - time.time()) / 60.0
             if left_min is not None and left_min < 1.0:
                 if follow_proc is not None:
@@ -631,6 +705,14 @@ def run_parallel_shard_merge(
             if len(waves) > 1:
                 print(f"[fitq quantize] stage={stage['name']} wave={w_idx + 1}/{len(waves)} shards={len(wave_shards)}", flush=True)
             procs: list[tuple[str, dict, subprocess.Popen]] = []
+            wave_follow_proc: subprocess.Popen | None = None
+            wave_merge_argv: list[str] | None = None
+            if wave_fold_dir is not None:
+                w_rr = _wave_row_range(wave_shards)
+                assert w_rr is not None
+                wave_merge_argv = _replace_merge_argv(
+                    merge_argv, [str(sh["out"]) for sh in wave_shards], out_dir=wave_fold_dir, row_range=w_rr,
+                )
             try:
                 for sh in wave_shards:
                     s_out = sh.get("out")
@@ -669,8 +751,12 @@ def run_parallel_shard_merge(
                     sh_argv = (_rewrite_flag_value(sh["argv"], "--max-minutes", f"{max(left_min, 0.01):.2f}")
                                if (is_hout and left_min is not None) else sh["argv"])
                     procs.append((str(gid) if gid is not None else "cpu/default", sh, _spawn(mod, sh_argv, extra_env=env_i or None)))
-                if merge_mode == MergeMode.FOLLOW_CONSUME and procs:
-                    follow_proc = _spawn(mod, [*merge_argv, "--follow", "--consume", "--poll-sec", "15", "--max-minutes", "0"], extra_env=extra_env)
+                if wave_merge_argv is not None and procs:
+                    wf_argv = _rewrite_flag_value(wave_merge_argv, "--merge-procs", "1")
+                    wave_follow_proc = _spawn(mod, [*wf_argv, "--follow", "--consume", "--poll-sec", "15", "--max-minutes", "0"], extra_env=extra_env)
+                elif is_last_wave and merge_mode == MergeMode.FOLLOW_CONSUME and procs:
+                    ff_argv = _rewrite_flag_value(eff_merge_argv, "--merge-procs", "1")
+                    follow_proc = _spawn(mod, [*ff_argv, "--follow", "--consume", "--poll-sec", "15", "--max-minutes", "0"], extra_env=extra_env)
                 bad_rc, paused = 0, False
                 for lbl, _sh, proc in procs:
                     rc = proc.wait()
@@ -680,20 +766,48 @@ def run_parallel_shard_merge(
                     elif rc != 0:
                         print(f"[fitq quantize] stage={stage['name']} gpu={lbl} exited with code {rc}", file=sys.stderr)
                         bad_rc = bad_rc or rc
-                        _term([p for _, _, p in procs if p is not proc] + ([follow_proc] if follow_proc else []))
+                        aux = [p for p in (follow_proc, wave_follow_proc) if p is not None]
+                        _term([p for _, _, p in procs if p is not proc] + aux)
                 if bad_rc != 0:
                     return bad_rc
                 if paused:
-                    if follow_proc is not None:
-                        _term([follow_proc])
+                    aux = [p for p in (follow_proc, wave_follow_proc) if p is not None]
+                    if aux:
+                        _term(aux)
                     return 3
             except BaseException:
-                _term([p for _, _, p in procs] + ([follow_proc] if follow_proc else []))
+                aux = [p for p in (follow_proc, wave_follow_proc) if p is not None]
+                _term([p for _, _, p in procs] + aux)
                 raise
             if is_hout:
                 for sh in wave_shards:
                     if (s_out := sh.get("out")) and (Path(s_out) / "work").is_dir() and (Path(s_out) / "manifest.json").is_file():
                         shutil.rmtree(Path(s_out) / "work", ignore_errors=True)
+            if wave_fold_dir is not None and wave_merge_argv is not None:
+                if wave_follow_proc is not None:
+                    try:
+                        wave_rc = int(wave_follow_proc.wait())
+                    except BaseException:
+                        _term([wave_follow_proc])
+                        raise
+                else:
+                    wf_idle = _rewrite_flag_value(wave_merge_argv, "--merge-procs", "2")
+                    wave_rc = _run(mod, [*wf_idle, "--follow", "--consume", "--poll-sec", "5", "--max-minutes", "0"], extra_env=extra_env)
+                if wave_rc != 0:
+                    return wave_rc
+                if has_valid_hout_manifest(wave_fold_dir):
+                    wf_res, w_removed = wave_fold_dir.resolve(), 0
+                    for sh in wave_shards:
+                        if sh.get("out") and (s_p := Path(sh["out"])).is_dir():
+                            s_res = s_p.resolve()
+                            if s_res != wf_res and s_res not in wf_res.parents:
+                                shutil.rmtree(s_p, ignore_errors=True)
+                                w_removed += 1
+                    print(f"[fitq quantize] folded hout wave {w_idx + 1}/{len(waves)} into {wave_fold_dir} "
+                          f"and cleaned up {w_removed} shard dir(s)", flush=True)
+                folded_merge_inputs.append(str(wave_fold_dir))
+            elif can_wave_fold and not is_last_wave:
+                folded_merge_inputs.extend(str(sh["out"]) for sh in wave_shards)
 
         if follow_proc is not None:
             try:
@@ -702,21 +816,20 @@ def run_parallel_shard_merge(
                 _term([follow_proc])
                 raise
         elif merge_mode == MergeMode.FOLLOW_CONSUME:
-            merge_rc = _run(mod, [*merge_argv, "--follow", "--consume", "--poll-sec", "5", "--max-minutes", "0"], extra_env=extra_env)
+            merge_rc = _run(mod, [*eff_merge_argv, "--follow", "--consume", "--poll-sec", "5", "--max-minutes", "0"], extra_env=extra_env)
         else:
-            merge_rc = _run(mod, merge_argv, extra_env=extra_env)
+            merge_rc = _run(mod, eff_merge_argv, extra_env=extra_env)
 
         if merge_rc == 0 and is_hout and has_valid_hout_manifest(merge_out_dir):
             assert merge_out_dir is not None
             merged_res, removed = merge_out_dir.resolve(), 0
-            for wave_shards in waves:
-                for sh in wave_shards:
-                    if not sh.get("out") or not (s_path := Path(sh["out"])).is_dir():
-                        continue
-                    s_res = s_path.resolve()
-                    if s_res != merged_res and s_res not in merged_res.parents:
-                        shutil.rmtree(s_path, ignore_errors=True)
-                        removed += 1
+            for cand in [*(Path(sh["out"]) for ws in waves for sh in ws if sh.get("out")), *wave_fold_dirs]:
+                if not cand.is_dir():
+                    continue
+                s_res = cand.resolve()
+                if s_res != merged_res and s_res not in merged_res.parents:
+                    shutil.rmtree(cand, ignore_errors=True)
+                    removed += 1
             if removed:
                 print(f"[fitq quantize] cleaned up {removed} merged hout shard dir(s) after verifying {merge_out_dir / 'manifest.json'}", flush=True)
         if merge_rc == 0 and is_sens and merge_out_dir is not None:

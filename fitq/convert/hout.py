@@ -1776,22 +1776,41 @@ def _main_impl(argv=None) -> int:
         valid_mask = None
 
     max_min = None if (a.max_minutes is None or a.max_minutes <= 0) else a.max_minutes
-    if a.merge and a.follow:
-        consume = bool(a.consume) if a.consume is not None else (not a.keep_work)
-        try:
-            merge_follow([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, labels=a.hout_labels,
-                         works=a.block_work, consume=consume, poll_sec=a.poll_sec, budget_min=max_min,
-                         stop_file=a.stop_file, procs=a.merge_procs, kl_mask=kl_mask, valid_mask=valid_mask)
-        except Budget as e:
-            log(str(e))
-            return 3
-        return 0   # finished, or stopped by the stop file (no manifest yet: rerun)
+    if a.merge:
+        merge_row0 = 0
+        if a.block:
+            raise HoutError("--block cannot be combined with --merge; use --row-range r0:r1 for partial wave merges")
+        if a.row_range:
+            parts = str(a.row_range).split(":")
+            if len(parts) != 2:
+                raise HoutError(f"--row-range {a.row_range!r}: expected r0:r1 (half-open 0-based row slice)")
+            try:
+                merge_row0, merge_r1 = int(parts[0]), int(parts[1])
+            except ValueError:
+                raise HoutError(f"--row-range {a.row_range!r}: r0 and r1 must be integers") from None
+            if not 0 <= merge_row0 < merge_r1 <= ids.shape[0]:
+                raise HoutError(f"--row-range {a.row_range}: must satisfy 0 <= r0 < r1 <= {ids.shape[0]} rows")
+            ids = ids[merge_row0:merge_r1].contiguous()
+            kl_mask = kl_mask[merge_row0:merge_r1].contiguous() if kl_mask is not None else None
+            valid_mask = valid_mask[merge_row0:merge_r1].contiguous() if valid_mask is not None else None
+        if a.follow:
+            consume = bool(a.consume) if a.consume is not None else (not a.keep_work)
+            try:
+                merge_follow([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, labels=a.hout_labels,
+                             works=a.block_work, consume=consume, poll_sec=a.poll_sec, budget_min=max_min,
+                             stop_file=a.stop_file, procs=a.merge_procs, kl_mask=kl_mask, valid_mask=valid_mask,
+                             row0=merge_row0)
+            except Budget as e:
+                log(str(e))
+                return 3
+            return 0   # finished, or stopped by the stop file (no manifest yet: rerun)
+        if a.consume or a.block_work:
+            p.error("--consume / --block-work need --merge --follow")
+        merge([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, labels=a.hout_labels, procs=a.merge_procs,
+              kl_mask=kl_mask, valid_mask=valid_mask, row0=merge_row0)
+        return 0
     if a.follow or a.consume or a.block_work:
         p.error("--follow / --consume / --block-work need --merge")
-    if a.merge:
-        merge([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, labels=a.hout_labels, procs=a.merge_procs,
-              kl_mask=kl_mask, valid_mask=valid_mask)
-        return 0
     row0 = 0
     if a.block and a.row_range:
         raise HoutError("--block and --row-range are exclusive")
