@@ -1354,9 +1354,9 @@ def estimate_hout_segment_terms(arch, *, blk: int = 16, experts: str = "off") ->
 def hout_offload_vram_headroom_bytes(*, hout_acc_bytes: int = 0, max_gram_dim: int = 0) -> int:
     """VRAM headroom ``hout`` backward needs beyond layer weights: base allocator/autograd
     headroom + resident FP32 H_out accumulators + ``2 * g_dim^2 * 4`` Gram workspace.
-    That ``2 * g_dim^2 * 4`` term equals ``g_dim^2 * 8``, covering both the FP32 Gram PSD
-    check and the rare FP64 fallback accumulator (whose ``H32`` cast and ``is_gram_psd``
-    check run on CPU after moving ``H64`` off-device)."""
+    That ``2 * g_dim^2 * 4`` term equals ``g_dim^2 * 8``, covering the FP32 Gram PSD
+    check and a single tripped FP64 fallback accumulator (whose ``H32`` cast and
+    ``is_gram_psd`` check run on CPU after moving ``H64`` off-device)."""
     from fitq.convert.families._common import DEFAULT_OFFLOAD_HEADROOM_BYTES
 
     g = max(0, int(max_gram_dim))

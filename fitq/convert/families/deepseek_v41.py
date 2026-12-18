@@ -763,6 +763,8 @@ class DeepSeekV41Arch(FamilyAdapter):
             for l in engram_layers:
                 if l in self._engram_row_cache:
                     continue
+                if max_bytes is not None and max_bytes > 0 and (int(max_bytes) // row_bytes) <= 0:
+                    continue
                 lhi = self.engram_layout.layer_ids.index(l)
                 parts = [self.engram_hasher.hash_layer(ids, lhi).reshape(-1) for ids in ids_list if ids is not None]
                 if not parts:
