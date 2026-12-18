@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 import re
 import types
 from dataclasses import dataclass
@@ -78,6 +79,10 @@ def _hc_split_sinkhorn(
 
 
 _SPARSE_ATTN_Q_CHUNK = 256
+
+
+_ENGRAM_CACHE_BYTES = int(os.environ.get("FITQ_ENGRAM_CACHE_BYTES", str(6 << 30)))
+_ENGRAM_FETCH_CHUNK_ROWS = 65_536
 
 
 def _sparse_attn_chunk(
@@ -716,18 +721,35 @@ class DeepSeekV41Arch(FamilyAdapter):
             return torch.from_numpy(raw).view(torch.bfloat16).float().numpy()
         return raw.astype(np.float32, copy=False)
 
+    def _fetch_engram_rows_torch(self, layer_id: int, uniq: np.ndarray, *, chunk_rows: int = _ENGRAM_FETCH_CHUNK_ROWS) -> torch.Tensor:
+        """Fetch sorted unique Engram rows in bounded FP32 dequant chunks directly into ``self.dtype``."""
+        head_dim = int(self.engram_layout.head_dim)
+        u = np.asarray(uniq, dtype=np.int64).reshape(-1)
+        if u.size == 0:
+            return torch.empty((0, head_dim), dtype=self.dtype)
+        out = torch.empty((u.size, head_dim), dtype=self.dtype)
+        step = max(1, int(chunk_rows))
+        for i0 in range(0, u.size, step):
+            i1 = min(u.size, i0 + step)
+            out[i0:i1] = torch.from_numpy(self._fetch_engram_rows_np(layer_id, u[i0:i1])).to(self.dtype)
+        return out
+
+    def _fetch_engram_miss(self, layer_id: int, miss_idx: np.ndarray) -> torch.Tensor:
+        u, inv = np.unique(miss_idx, return_inverse=True)
+        return self._fetch_engram_rows_torch(layer_id, u).index_select(0, torch.from_numpy(inv))
+
     def _gather_engram_rows(self, layer_id: int, hash_ids: np.ndarray) -> torch.Tensor:
         bsz, seqlen, n_cols = hash_ids.shape
         cached = self._engram_row_cache.get(layer_id)
         if cached is not None:
-            vals = cached.lookup(hash_ids, fetch_miss=None)
+            vals = cached.lookup(hash_ids, fetch_miss=lambda m: self._fetch_engram_miss(layer_id, m))
             return vals.reshape(bsz, seqlen, n_cols * self.engram_layout.head_dim)
         uniq, inv = np.unique(hash_ids.reshape(-1), return_inverse=True)
-        vals = self._fetch_engram_rows_np(layer_id, uniq)[inv]
-        return torch.from_numpy(vals.reshape(bsz, seqlen, n_cols * self.engram_layout.head_dim))
+        vals = self._fetch_engram_rows_torch(layer_id, uniq).index_select(0, torch.from_numpy(inv))
+        return vals.reshape(bsz, seqlen, n_cols * self.engram_layout.head_dim)
 
     @contextlib.contextmanager
-    def ple_cache(self, layers, *ids_list, max_bytes: int | None = None):
+    def ple_cache(self, layers, *ids_list, max_bytes: int | None = _ENGRAM_CACHE_BYTES):
         if self.engram_layout is None or self.engram_hasher is None or not ids_list:
             yield
             return
@@ -735,18 +757,26 @@ class DeepSeekV41Arch(FamilyAdapter):
         if not engram_layers:
             yield
             return
+        row_bytes = int(self.engram_layout.head_dim) * torch.empty((), dtype=self.dtype).element_size()
         added = []
         try:
             for l in engram_layers:
                 if l in self._engram_row_cache:
                     continue
-                lhi = self.engram_layout.layer_ids.index(l)
-                uniq_parts = [np.unique(self.engram_hasher.hash_layer(ids, lhi)) for ids in ids_list if ids is not None]
-                if not uniq_parts:
+                if max_bytes is not None and max_bytes > 0 and (int(max_bytes) // row_bytes) <= 0:
                     continue
-                uniq = np.unique(np.concatenate(uniq_parts))
-                vals = torch.from_numpy(self._fetch_engram_rows_np(l, uniq)).to(self.dtype)
-                self._engram_row_cache[l] = HostTableCache(uniq, vals, exact=True)
+                lhi = self.engram_layout.layer_ids.index(l)
+                parts = [self.engram_hasher.hash_layer(ids, lhi).reshape(-1) for ids in ids_list if ids is not None]
+                if not parts:
+                    continue
+                all_h = parts[0] if len(parts) == 1 else np.concatenate(parts)
+                self._engram_row_cache[l] = HostTableCache.build(
+                    all_h,
+                    lambda u, lid=l: self._fetch_engram_rows_torch(lid, u),
+                    max_bytes=max_bytes,
+                    row_bytes=row_bytes,
+                )
+                del all_h, parts
                 added.append(l)
             yield
         finally:

@@ -378,3 +378,57 @@ def test_expert_tap_result_consume_bit_exact_and_releases_fp64():
     assert "expandable_segments:True" in env_def.get("PYTORCH_CUDA_ALLOC_CONF", "")
     env_ovr = subprocess_env({"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"})
     assert env_ovr["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:128"
+
+
+def test_dsv41_engram_chunked_ple_cache_parity_and_cap():
+    """Chunked _fetch_engram_rows_torch + bounded HostTableCache ple_cache with miss
+    fallback must match full unchunked fetch bit-for-bit while bounding chunk sizes
+    and honoring max_bytes eviction."""
+    import numpy as np
+    from fitq.convert.families.deepseek_v41 import DeepSeekV41Arch
+
+    table = np.random.default_rng(42).standard_normal((500, 16), dtype=np.float32)
+    hash_grid = np.random.default_rng(7).integers(0, 500, size=(3, 20, 4), dtype=np.int64)
+    # Repeat a hot subset so frequency eviction keeps hot rows and evicts cold rows.
+    hash_grid[:, :10, :] = hash_grid[:, :10, :] % 20
+    fetch_sizes: list[int] = []
+
+    class _StubHasher:
+        def hash_layer(self, _ids, _lhi):
+            return hash_grid
+
+    arch = object.__new__(DeepSeekV41Arch)
+    arch.dtype = torch.bfloat16
+    arch.engram_layout = SimpleNamespace(layer_ids=(1,), head_dim=16)
+    arch.engram_hasher = _StubHasher()
+    arch._engram_row_cache = {}
+
+    def _fake_fetch(_layer_id: int, uniq: np.ndarray) -> np.ndarray:
+        fetch_sizes.append(int(uniq.size))
+        return table[uniq]
+
+    arch._fetch_engram_rows_np = _fake_fetch
+
+    # Reference: full unchunked gather in BF16.
+    ref = torch.from_numpy(table[hash_grid]).to(torch.bfloat16).reshape(3, 20, 4 * 16)
+
+    # 1) Chunked fetch with small chunk_rows=37 must never exceed 37 rows per call and match bit-for-bit.
+    uniq_all = np.unique(hash_grid)
+    got_chunked = arch._fetch_engram_rows_torch(1, uniq_all, chunk_rows=37)
+    assert max(fetch_sizes) <= 37
+    assert torch.equal(got_chunked, torch.from_numpy(table[uniq_all]).to(torch.bfloat16))
+
+    # 2) Bounded ple_cache (cap = 20 rows = 640 bytes in BF16) must evict cold rows and recover them via fetch_miss.
+    fetch_sizes.clear()
+    with arch.ple_cache([1], torch.zeros(3, 20, dtype=torch.int64), max_bytes=20 * 16 * 2):
+        cache = arch._engram_row_cache[1]
+        assert not cache.exact and cache.keys.size == 20
+        got = arch._gather_engram_rows(1, hash_grid)
+    assert 1 not in arch._engram_row_cache
+    assert torch.equal(got, ref)
+
+    # 3) Planted-fault control: corrupting a table row must break parity.
+    table_bad = table.copy()
+    table_bad[int(hash_grid[0, 0, 0]), 0] += 5.0
+    arch._fetch_engram_rows_np = lambda _lid, u: table_bad[u]
+    assert not torch.equal(arch._gather_engram_rows(1, hash_grid), ref)
