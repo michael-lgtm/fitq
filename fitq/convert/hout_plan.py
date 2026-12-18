@@ -364,39 +364,62 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
 
 
 def _load_verified_torch(fp: Path, expected_sha: str) -> dict:
-    """Stream-verify a statistics shard's SHA-256 without double-buffering, then deserialize on CPU."""
-    if file_sha256(fp) != expected_sha:
-        raise HoutError(f"{fp}: sha256 differs from its manifest")
-    return torch.load(fp, map_location="cpu")
+    """Stream-verify SHA-256 and rewind a single open file handle (no double-buffer or rename race), then load."""
+    with open(fp, "rb") as fh:
+        h = hashlib.sha256()
+        for chunk in iter(lambda: fh.read(16 << 20), b""):
+            h.update(chunk)
+        if h.hexdigest() != expected_sha:
+            raise HoutError(f"{fp}: sha256 differs from its manifest")
+        fh.seek(0)
+        return torch.load(fh, map_location="cpu")
+
+
+def _aliased_storage_ptrs(acc: dict) -> set[int]:
+    """Return data pointers shared by more than one tensor in ``acc`` so in-place adds skip aliased entries."""
+    seen: set[int] = set()
+    dup: set[int] = set()
+    tensors = list(acc["dense"].values())
+    if "experts" in acc:
+        tensors.extend(acc["experts"][k] for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n"))
+    for t in tensors:
+        if isinstance(t, torch.Tensor):
+            ptr = t.data_ptr()
+            if ptr in seen:
+                dup.add(ptr)
+            else:
+                seen.add(ptr)
+    return dup
 
 
 def _sum_file(n: str, parts: list, shas: list) -> dict:
     acc = None
+    aliased: set[int] = set()
     for p, sha in zip(parts, shas):
         d = _load_verified_torch(Path(p) / n, sha)
         if acc is None:
             acc = d
+            aliased = _aliased_storage_ptrs(acc)
             continue
         for k in list(d["dense"]):
             v = d["dense"].pop(k)
             cur = acc["dense"][k]
-            if cur.dtype == v.dtype:
+            if cur.dtype == v.dtype and cur.data_ptr() not in aliased:
                 cur.add_(v)
             else:
                 acc["dense"][k] = cur + v
-            del v
+            del cur, v
         if "experts" in d:
             ea, eb = acc["experts"], d["experts"]
             for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n"):
                 v = eb.pop(k)
                 cur = ea[k]
-                if cur.dtype == v.dtype:
+                if cur.dtype == v.dtype and cur.data_ptr() not in aliased:
                     cur.add_(v)
                 else:
                     ea[k] = cur + v
-                del v
+                del cur, v
             ea["ntok"] += eb["ntok"]
-        del d
     return acc
 
 

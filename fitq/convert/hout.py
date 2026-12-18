@@ -1417,9 +1417,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 for l, bad_names in bad_by_l.items():
                     for bn in bad_names:
                         H64 = _symmetrize_inplace(fb_caps[l].dense.pop(bn))
-                        H32 = H64.float()
-                        caps[l].dense[bn] = (H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64).cpu()
-                        del H32, H64
+                        ok32 = is_gram_psd(H64, tol=1e-3, symmetric=True)
+                        caps[l].dense[bn] = (H64.float() if ok32 else H64).cpu()
+                        del H64
                 del fb_caps
                 free()
         w2 = time.time()
