@@ -210,18 +210,19 @@ def test_build_hout_waves_plan_honors_max_host_ram_when_offloading(tmp_path: Pat
     assert plan_dsv41_48g is not None
     assert len(plan_dsv41_48g["waves"][0]) == 2
 
-    # Unknown free VRAM (e.g. ROCm without nvidia-smi): auto MoE charges offload RAM conservatively -> capped to 2.
+    # Unknown or partial free VRAM (e.g. ROCm or incomplete nvidia-smi): auto MoE charges offload RAM -> capped to 2.
     import fitq.convert.runtime.subprocess_orch as so
-    monkeypatch.setattr(so, "query_nvidia_smi_gpus", lambda: {})
-    plan_unknown_vram = _build_hout_waves_plan(
-        **common,
-        max_layer_params=int(13.6e9),
-        offload_mode="auto",
-        max_gram_dim=32768,
-        free_vram_bytes_override=None,
-    )
-    assert plan_unknown_vram is not None
-    assert len(plan_unknown_vram["waves"][0]) == 2
+    for smi_map in ({}, {"0": (int(61.86 * (1 << 30)), int(64 * (1 << 30)))}):
+        monkeypatch.setattr(so, "query_nvidia_smi_gpus", lambda m=smi_map: m)
+        plan_unknown_vram = _build_hout_waves_plan(
+            **common,
+            max_layer_params=int(13.6e9),
+            offload_mode="auto",
+            max_gram_dim=32768,
+            free_vram_bytes_override=None,
+        )
+        assert plan_unknown_vram is not None
+        assert len(plan_unknown_vram["waves"][0]) == 2
 
     # Direct check of hout_offload_vram_headroom_bytes on _FakeArch (64 GiB stays on GPU; 48 GiB offloads).
     hdr_dsv41 = hout_offload_vram_headroom_bytes(hout_acc_bytes=int(6.94 * (1 << 30)), max_gram_dim=32768)
@@ -449,6 +450,11 @@ def test_dsv41_engram_chunked_ple_cache_parity_and_cap():
         got = arch._gather_engram_rows(1, hash_grid)
     assert 1 not in arch._engram_row_cache
     assert torch.equal(got, ref)
+
+    # 2b) Positive sub-row max_bytes (< 1 row = 32 bytes in BF16) must skip caching entirely.
+    with arch.ple_cache([1], torch.zeros(3, 20, dtype=torch.int64), max_bytes=1):
+        assert 1 not in arch._engram_row_cache
+        assert torch.equal(arch._gather_engram_rows(1, hash_grid), ref)
 
     # 3) Planted-fault control: corrupting a table row must break parity.
     table_bad = table.copy()

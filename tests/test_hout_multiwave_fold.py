@@ -275,6 +275,7 @@ def test_run_parallel_shard_merge_folds_nonfinal_wave_and_resumes_in_place(tmp_p
     def _write_out_manifest(argv: list[str]) -> None:
         out_p = Path(argv[argv.index("--out") + 1])
         out_p.mkdir(parents=True, exist_ok=True)
+        (out_p / "layer000.pt").write_bytes(b"ok")
         (out_p / "manifest.json").write_text(json.dumps({"files": {"layer000.pt": "b"}, "rows": 108}), encoding="utf-8")
 
     def fake_run(_mod: str, argv: list[str], extra_env=None) -> int:
@@ -322,6 +323,7 @@ def test_run_parallel_shard_merge_folds_nonfinal_wave_and_resumes_in_place(tmp_p
 
     # Case B: Resume when hout_wave_0 already exists (wave 0 must be skipped without folding again).
     (work / "hout_wave_0").mkdir(parents=True)
+    (work / "hout_wave_0" / "layer000.pt").write_bytes(b"ok")
     (work / "hout_wave_0" / "manifest.json").write_text(json.dumps({"files": {"layer000.pt": "c"}, "rows": 108}), encoding="utf-8")
     events.clear()
     rc2 = run_parallel_shard_merge(
@@ -334,23 +336,32 @@ def test_run_parallel_shard_merge_folds_nonfinal_wave_and_resumes_in_place(tmp_p
     assert rc2 == 0
     assert all(ev[0] == "spawn" for ev in events), f"expected wave 0 skip (no run), got {events}"
 
-    # Case C: Mismatched existing hout_wave_0 manifest must raise BEFORE deleting shard dirs.
-    (work / "hout_wave_0").mkdir(parents=True, exist_ok=True)
-    (work / "hout_wave_0" / "manifest.json").write_text(json.dumps({"files": {"layer000.pt": "c"}, "row0": 0, "rows": 54}), encoding="utf-8")
-    (work / "hout_shard_0").mkdir(parents=True, exist_ok=True)
-    raised_mismatch = False
-    try:
-        run_parallel_shard_merge(
-            _mk_stage(),
-            keep_work=False,
-            run_stage_fn=fake_run,
-            spawn_stage_fn=fake_spawn,
-            terminate_procs_fn=lambda _ps: None,
-        )
-    except ValueError:
-        raised_mismatch = True
-    assert raised_mismatch, "mismatched hout_wave_0 manifest must fail loudly"
-    assert (work / "hout_shard_0").is_dir(), "mismatched wave manifest must not delete existing shards"
+    # Case C: Mismatched or missing-file existing hout_wave_0 manifest must raise BEFORE deleting shard dirs.
+    for bad_man, create_file in (
+        ({"files": {"layer000.pt": "c"}, "row0": 0, "rows": 54}, True),
+        ({"files": {"layer000.pt": "c"}, "row0": 0, "rows": 108}, False),
+    ):
+        (work / "hout_wave_0").mkdir(parents=True, exist_ok=True)
+        lf = work / "hout_wave_0" / "layer000.pt"
+        if create_file:
+            lf.write_bytes(b"ok")
+        elif lf.exists():
+            lf.unlink()
+        (work / "hout_wave_0" / "manifest.json").write_text(json.dumps(bad_man), encoding="utf-8")
+        (work / "hout_shard_0").mkdir(parents=True, exist_ok=True)
+        raised_mismatch = False
+        try:
+            run_parallel_shard_merge(
+                _mk_stage(),
+                keep_work=False,
+                run_stage_fn=fake_run,
+                spawn_stage_fn=fake_spawn,
+                terminate_procs_fn=lambda _ps: None,
+            )
+        except ValueError:
+            raised_mismatch = True
+        assert raised_mismatch, f"invalid hout_wave_0 manifest ({bad_man}, file={create_file}) must fail loudly"
+        assert (work / "hout_shard_0").is_dir(), "invalid wave manifest must not delete existing shards"
 
 
 def test_three_wave_prefix_carry_preserves_fp32_sum_order_and_guards_overlap(tmp_path: Path):
@@ -425,6 +436,7 @@ def test_three_wave_prefix_carry_preserves_fp32_sum_order_and_guards_overlap(tmp
     def _mk_man(argv: list[str]) -> None:
         out_p = Path(argv[argv.index("--out") + 1])
         out_p.mkdir(parents=True, exist_ok=True)
+        (out_p / "layer000.pt").write_bytes(b"ok")
         rr = argv[argv.index("--row-range") + 1] if "--row-range" in argv else "0:12"
         a_i, b_i = (int(x) for x in rr.split(":", 1))
         (out_p / "manifest.json").write_text(json.dumps({"row0": a_i, "rows": b_i - a_i, "files": {"layer000.pt": "x"}}), encoding="utf-8")
@@ -445,6 +457,7 @@ def test_three_wave_prefix_carry_preserves_fp32_sum_order_and_guards_overlap(tmp
 
     # Resume when only hout_wave_1 (0:8) exists (hout_wave_0 already pruned): must skip waves 0 & 1 and run only wave 2.
     (work3 / "hout_wave_1").mkdir(parents=True, exist_ok=True)
+    (work3 / "hout_wave_1" / "layer000.pt").write_bytes(b"ok")
     (work3 / "hout_wave_1" / "manifest.json").write_text(json.dumps({"row0": 0, "rows": 8, "files": {"layer000.pt": "x"}}), encoding="utf-8")
     merge_calls.clear()
     rc3_res = run_parallel_shard_merge(stage3, keep_work=False, run_stage_fn=lambda _m, av, extra_env=None: (_mk_man(av), 0)[1],
@@ -453,7 +466,7 @@ def test_three_wave_prefix_carry_preserves_fp32_sum_order_and_guards_overlap(tmp
     m_res = merge_calls[0].index("--merge") + 1
     assert merge_calls[0][m_res : m_res + 3] == [str(work3 / "hout_wave_1"), str(work3 / "hout_shard_4"), str(work3 / "hout_shard_5")]
 
-    # Overlapping inputs in merge_follow(consume=True) must raise HoutError BEFORE stubbing input files.
+    # Overlapping inputs in merge_follow(consume=True) must raise HoutError BEFORE stubbing input files (finished + live).
     ov_out = tmp_path / "ov_out"
     raised_ov = False
     try:
@@ -464,10 +477,29 @@ def test_three_wave_prefix_carry_preserves_fp32_sum_order_and_guards_overlap(tmp
     assert raised_ov, "overlapping merge_follow inputs must raise HoutError"
     assert not _is_stub(ref_shards[0] / "layer000.pt"), "overlapping inputs must not be stubbed before validation"
 
-    # Mixed seconds types must raise HoutError rather than silently returning raw list.
-    raised_sec = False
+    live_bad = tmp_path / "live_bad_shard"
+    (live_bad / "work").mkdir(parents=True)
+    sha_lb = atomic_hash_torch_save({"dense": {"wq": torch.ones((2, 2))}}, live_bad / "layer000.pt")
+    (live_bad / "work" / "state.json").write_text(
+        json.dumps({"sig": {"row0": 1, "rows": 2}, "files": {"layer000.pt": sha_lb}}), encoding="utf-8"
+    )
+    raised_live = False
     try:
-        _merge_seconds([{"seconds": {"fwd": [1.0]}}, {"seconds": 2.0}])
+        merge_follow([ref_shards[0], live_bad], tmp_path / "ov_live_out", ids[0:4], text, seed=0, log=lambda _m: None,
+                     consume=True, poll_sec=0.01, procs=1, kl_mask=kl_mask[0:4], valid_mask=vm[0:4], row0=0)
     except HoutError:
-        raised_sec = True
-    assert raised_sec, "mixed manifest seconds types must raise HoutError"
+        raised_live = True
+    assert raised_live, "live overlapping work/state.json must raise HoutError before stubbing"
+    assert not _is_stub(ref_shards[0] / "layer000.pt") and not _is_stub(live_bad / "layer000.pt")
+
+    # Mixed or malformed seconds types must raise HoutError rather than silently falling back or raising TypeError.
+    for bad_mans in (
+        [{"seconds": {"fwd": [1.0]}}, {"seconds": 2.0}],
+        [{"seconds": {"fwd": 1.0}}, {"seconds": {"fwd": [2.0]}}],
+    ):
+        raised_sec = False
+        try:
+            _merge_seconds(bad_mans)
+        except HoutError:
+            raised_sec = True
+        assert raised_sec, f"malformed manifest seconds {bad_mans} must raise HoutError"

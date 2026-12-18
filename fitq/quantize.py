@@ -432,7 +432,7 @@ def _build_hout_waves_plan(
                 from fitq.convert.runtime.subprocess_orch import query_nvidia_smi_gpus
                 smi = query_nvidia_smi_gpus()
                 sel = [str(g) for g in gpus if str(g) in smi]
-                if sel:
+                if len(sel) == len(gpus):
                     free_vram = min(smi[gid][0] for gid in sel)
             if free_vram is not None and free_vram > 0:
                 from fitq.budget.memory import hout_offload_vram_headroom_bytes

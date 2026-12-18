@@ -422,7 +422,17 @@ def _merge_seconds(mans: list[dict]):
         return 0.0
     if all(isinstance(v, dict) for v in vals):
         keys = dict.fromkeys(k for v in vals for k in v)
-        return {k: [x for v in vals for x in v.get(k, ())] for k in keys}
+        out_sec: dict[str, list] = {}
+        for k in keys:
+            merged_list: list = []
+            for v in vals:
+                if k not in v:
+                    continue
+                if not isinstance(v[k], list):
+                    raise HoutError(f"hout merge: manifest seconds[{k!r}] must be a list, got {type(v[k]).__name__}")
+                merged_list.extend(v[k])
+            out_sec[k] = merged_list
+        return out_sec
     if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
         return round(sum(float(v) for v in vals), 2)
     raise HoutError(f"hout merge: inconsistent manifest seconds types: {[type(v).__name__ for v in vals]}")
@@ -535,19 +545,41 @@ def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int 
                                     + str(out.name).encode() + b'"}')
                     os.replace(tmp, f)
 
-    def _check_ready_manifests() -> list | None:
+    def _check_live_slices() -> list | None:
         mans = [json.loads((p / "manifest.json").read_text()) if (p / "manifest.json").exists() else None
                 for p in parts]
         if all(m is not None for m in mans):
             _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask, valid_mask=valid_mask, row0=row0)
             return mans
+        spans: list[tuple[Path, int, int]] = []
+        for p, w, m in zip(parts, works, mans):
+            if m is not None:
+                spans.append((p, int(m.get("row0", 0)), int(m["rows"])))
+            elif (w / "state.json").exists():
+                try:
+                    sig_w = json.loads((w / "state.json").read_text()).get("sig") or {}
+                except (OSError, json.JSONDecodeError):
+                    return None
+                if "rows" not in sig_w:
+                    return None
+                spans.append((p, int(sig_w.get("row0", 0)), int(sig_w["rows"])))
+            else:
+                return None
+        cur = int(row0)
+        for p, r0_p, rows_p in spans:
+            if rows_p < 1 or r0_p != cur:
+                raise HoutError(f"{p}: live slice row0={r0_p} rows={rows_p} does not follow row {cur} (overlap or gap)")
+            cur += rows_p
+        if cur != int(row0) + int(ids.shape[0]):
+            raise HoutError(f"live slices cover {cur - int(row0)} rows from {row0}, expected {ids.shape[0]}")
         return None
 
-    _check_ready_manifests()
+    mans = _check_live_slices()
     stub_done()
     while True:
-        _check_ready_manifests()
-        have = [_block_files(p, w) for p, w in zip(parts, works)]
+        if mans is None:
+            mans = _check_live_slices()
+        have = [dict(m["files"]) for m in mans] if mans is not None else [_block_files(p, w) for p, w in zip(parts, works)]
         ready = sorted(set.intersection(*[set(h) for h in have]) - set(fol["merged"]), reverse=True) if have else []
         shas_of = {n: [h[n] for h in have] for n in ready}
 
@@ -560,7 +592,8 @@ def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int 
             log(f"hout follow: {n} merged from {len(parts)} blocks")
 
         _merge_files(out, [(n, parts, shas_of[n]) for n in ready], procs, landed)
-        mans = _check_ready_manifests()
+        if mans is None:
+            mans = _check_live_slices()
         if mans is not None:
             if set(mans[0]["files"]) - set(fol["merged"]):
                 continue
