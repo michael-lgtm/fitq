@@ -1356,8 +1356,8 @@ def hout_offload_vram_headroom_bytes(*, hout_acc_bytes: int = 0, max_gram_dim: i
     headroom + resident FP32 H_out accumulators + ``2 * g_dim^2 * 4`` Gram workspace.
     That ``2 * g_dim^2 * 4`` term equals ``g_dim^2 * 8``, covering the FP32 Gram PSD
     check and a single tripped FP64 fallback accumulator during ``_run_bwd_pass(fb_caps)``
-    (segment layers are released via ``lay.clear(); free()`` before GPU ``H32`` cast and
-    ``is_gram_psd`` run)."""
+    (``lay.clear(); free()`` releases unreferenced layer weights before GPU ``is_gram_psd``
+    checks each FP64 Gram without allocating an extra FP32 copy up front)."""
     from fitq.convert.families._common import DEFAULT_OFFLOAD_HEADROOM_BYTES
 
     g = max(0, int(max_gram_dim))
