@@ -21,7 +21,9 @@ Sizing modes (give at most one):
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from enum import Enum
+import errno
 import hashlib
 import json
 import math
@@ -1467,6 +1469,44 @@ def _argv_with_budget(argv: list[str], flag: str, minutes: float) -> list[str]:
     return _rewrite_flag(argv, flag, f"{max(minutes, 0.01):.2f}")
 
 
+@contextmanager
+def _work_dir_lock(work_dir: Path):
+    """Hold an exclusive non-blocking POSIX ``flock`` on ``<work>/.quantize.lock``.
+
+    Releases strictly by closing the descriptor (never ``LOCK_UN``) so child ``convert`` processes inheriting
+    the descriptor via ``pass_fds`` keep the lock alive even if the parent process is killed. Yields the open
+    fd on POSIX, or ``None`` when ``fcntl`` / filesystem locking is unavailable (callers must skip foreign-claim
+    sweeps when ``None``). Assumes exclusive local ownership of ``work_dir`` (do not mix remote NFS workers).
+    """
+    try:
+        import fcntl
+    except ImportError:
+        yield None
+        return
+    try:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(work_dir / ".quantize.lock", os.O_CREAT | os.O_RDWR, 0o666)
+    except OSError as e:
+        raise QuantizeError(f"cannot lock work directory {work_dir}: {e}") from None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise QuantizeError(f"work directory {work_dir} is already in use by another live fitq quantize process") from None
+    except OSError as e:
+        os.close(fd)
+        if e.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            raise QuantizeError(f"work directory {work_dir} is already in use by another live fitq quantize process") from None
+        if e.errno in (errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS):
+            yield None
+            return
+        raise QuantizeError(f"cannot lock work directory {work_dir}: {e}") from None
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def _run_moe_lead_workers(
     stage: dict,
     plan_map_result_path: Path | None,
@@ -1474,6 +1514,7 @@ def _run_moe_lead_workers(
     init_timeout_s: float = 3600.0,
     extra_env: dict[str, str] | None = None,
     budget_min: float | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> int:
     """Run MoE lead (`--expert-workers --pipeline 2`) on gpus[0] + N-1 workers (`--worker`) on gpus[1:]."""
     mg, mod = stage["multi_gpu"], stage["module"]
@@ -1484,7 +1525,9 @@ def _run_moe_lead_workers(
               if plan_map_result_path is not None else list(av))
         return _argv_with_budget(av, "--budget-min", budget_min) if budget_min is not None else av
     lead_ready = Path(mg["work_dir"]) / "lead.ready"
-    lead_proc = _spawn_stage_subprocess(mod, _maybe_patch(mg["lead"]["argv"]), extra_env={**base_env, **_gpu_env(mg["lead"]["gpu"])})
+    lead_proc = _spawn_stage_subprocess(
+        mod, _maybe_patch(mg["lead"]["argv"]), extra_env={**base_env, **_gpu_env(mg["lead"]["gpu"])}, pass_fds=pass_fds,
+    )
     worker_procs: list[subprocess.Popen] = []
 
     def _is_lead_ready() -> bool:
@@ -1509,7 +1552,11 @@ def _run_moe_lead_workers(
             _terminate_procs([lead_proc])
             return 1
         for wspec in mg["workers"]:
-            worker_procs.append(_spawn_stage_subprocess(mod, _maybe_patch(wspec["argv"]), extra_env={**base_env, **_gpu_env(wspec["gpu"])}))
+            worker_procs.append(
+                _spawn_stage_subprocess(
+                    mod, _maybe_patch(wspec["argv"]), extra_env={**base_env, **_gpu_env(wspec["gpu"])}, pass_fds=pass_fds,
+                )
+            )
         while lead_proc.poll() is None:
             for wp in worker_procs:
                 wrc = wp.poll()
@@ -1540,174 +1587,200 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         _preflight_checks(plan, a)
-        state_path, state = _init_or_resume_state(plan)
     except QuantizeError as e:
         print(f"fitq quantize: {e}", file=sys.stderr)
         return 2
-    from fitq.convert.runtime.ux import format_preflight_summary, reap_stale_fitq_shm, shm_signal_guard
-    reap_stale_fitq_shm()
-    try:
-        pf_info = automap.inspect_model(Path(plan["model"]), model_settings=getattr(a, "model_settings", None))
-    except Exception:
-        pf_info = {}
-    print(
-        format_preflight_summary(
-            plan,
-            info=pf_info,
-            smi_gpus=_query_nvidia_smi_gpus(),
-            expert_source=str(getattr(a, "expert_source", "auto") or "auto"),
-            offload_experts=str(getattr(a, "offload_experts", "auto") or "auto"),
-            pack_mode=str(getattr(a, "pack_mode", DEFAULT_PACK_MODE) or DEFAULT_PACK_MODE),
-            stream_wave_size=str(getattr(a, "stream_wave_size", "auto") or "auto"),
-            clean_shard=str(getattr(a, "clean_shard", "auto") or "auto"),
-        ),
-        flush=True,
-    )
     work_dir, out_dir, gpus = Path(plan["work"]), Path(plan["out"]), list(plan.get("gpus") or [])
-    has_plan_map = any(s["name"] == "plan_map" for s in plan["stages"])
-    has_ingest = any(s["name"] == "ingest" for s in plan["stages"])
-    if auto_map_doc is not None and "auto_width_map" in plan and not has_plan_map:
-        automap.write_width_map(auto_map_doc, Path(plan["auto_width_map"]["path"]))
+    cleanup_dir: Path | None = None
+    try:
+        with _work_dir_lock(work_dir) as lock_fd:
+            state_path, state = _init_or_resume_state(plan)
+            from fitq.convert.runtime.ux import format_preflight_summary, reap_stale_fitq_shm, shm_signal_guard
+            reap_stale_fitq_shm()
+            try:
+                pf_info = automap.inspect_model(Path(plan["model"]), model_settings=getattr(a, "model_settings", None))
+            except Exception:
+                pf_info = {}
+            print(
+                format_preflight_summary(
+                    plan,
+                    info=pf_info,
+                    smi_gpus=_query_nvidia_smi_gpus(),
+                    expert_source=str(getattr(a, "expert_source", "auto") or "auto"),
+                    offload_experts=str(getattr(a, "offload_experts", "auto") or "auto"),
+                    pack_mode=str(getattr(a, "pack_mode", DEFAULT_PACK_MODE) or DEFAULT_PACK_MODE),
+                    stream_wave_size=str(getattr(a, "stream_wave_size", "auto") or "auto"),
+                    clean_shard=str(getattr(a, "clean_shard", "auto") or "auto"),
+                ),
+                flush=True,
+            )
+            has_plan_map = any(s["name"] == "plan_map" for s in plan["stages"])
+            has_ingest = any(s["name"] == "ingest" for s in plan["stages"])
+            if auto_map_doc is not None and "auto_width_map" in plan and not has_plan_map:
+                automap.write_width_map(auto_map_doc, Path(plan["auto_width_map"]["path"]))
 
-    stages, plan_map_result_path = plan["stages"], work_dir / "plan_map_result.json"
-    ram_env = {"FITQ_MAX_HOST_RAM_BYTES": str(int(plan["max_host_ram_bytes"]))} if plan.get("max_host_ram_bytes") else {}
-    single_gpu_env = {**ram_env, **(_gpu_env(gpus[0]) if gpus else {})}
+            stages, plan_map_result_path = plan["stages"], work_dir / "plan_map_result.json"
+            ram_env = {"FITQ_MAX_HOST_RAM_BYTES": str(int(plan["max_host_ram_bytes"]))} if plan.get("max_host_ram_bytes") else {}
+            single_gpu_env = {**ram_env, **(_gpu_env(gpus[0]) if gpus else {})}
+            conv_pass_fds = (lock_fd,) if lock_fd is not None else ()
 
-    def _fail_stage(sn: str, msg: str) -> int:
-        state["stages"][sn] = {"state": StageState.FAILED.value, "rc": 2}
-        _write_pipeline_state(state_path, state)
-        print(f"fitq quantize: {msg}", file=sys.stderr)
+            def _fail_stage(sn: str, msg: str) -> int:
+                state["stages"][sn] = {"state": StageState.FAILED.value, "rc": 2}
+                _write_pipeline_state(state_path, state)
+                print(f"fitq quantize: {msg}", file=sys.stderr)
+                return 2
+
+            t_budget0 = time.time()
+            max_hours = getattr(a, "max_hours", None)
+
+            def _budget_left_min() -> float | None:
+                """Minutes left of --max-hours (None: no budget)."""
+                return None if not max_hours else float(max_hours) * 60.0 - (time.time() - t_budget0) / 60.0
+
+            with shm_signal_guard():
+                for idx, stage in enumerate(stages):
+                    sname = stage["name"]
+                    if ((state.get("stages") or {}).get(sname) or {}).get("state") == StageState.DONE.value:
+                        print(f"[fitq quantize] stage={sname} state=done (skipping)", flush=True)
+                        continue
+                    left = _budget_left_min()
+                    if left is not None and left < 1.0:
+                        state.setdefault("stages", {})[sname] = {"state": StageState.PAUSED.value, "rc": 3}
+                        _write_pipeline_state(state_path, state)
+                        print(f"[fitq quantize] --max-hours {max_hours} used up before stage {sname}: paused (exit 3); "
+                              "rerun the same command to resume", file=sys.stderr)
+                        return 3
+                    state.setdefault("stages", {})[sname] = {"state": StageState.RUNNING.value, "rc": None}
+                    _write_pipeline_state(state_path, state)
+                    print(f"[fitq quantize] stage={sname} module={stage['module']}", flush=True)
+
+                    if sname == "ingest":
+                        rc = _run_ingest_stage(stage)
+                    elif sname == "plan_map":
+                        rc = _run_plan_map_stage(stage)
+                    elif sname == "sensitivity" and "multi_gpu" in stage:
+                        rc = _run_parallel_shard_merge(stage, extra_env=ram_env or None)
+                    elif sname == "hout":
+                        saved_hout = state.get("hout_exec_plan")
+                        try:
+                            if isinstance(saved_hout, dict) and saved_hout.get("name") == "hout":
+                                eff_stage = saved_hout
+                            else:
+                                if stage.get("disk_error"):
+                                    raise QuantizeError(str(stage["disk_error"]))
+                                eff_stage = _patch_hout_rows_from_ingest(stage, work_dir / "calib") if has_ingest else stage
+                                state["hout_exec_plan"] = eff_stage
+                                _write_pipeline_state(state_path, state)
+                            if a.hout_segment is not None:
+                                eff_stage = _hout_stage_with_segment(eff_stage, str(a.hout_segment))
+                            if "multi_gpu" in eff_stage:
+                                rc = _run_parallel_shard_merge(
+                                    eff_stage, extra_env={**ram_env, "CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
+                                    keep_work=bool(plan.get("keep_work", False)),
+                                    deadline=None if left is None else time.time() + left * 60.0,
+                                )
+                            else:
+                                h_argv = (_argv_with_budget(eff_stage["argv"], "--max-minutes", left) if left is not None
+                                          else eff_stage["argv"])
+                                rc = _run_stage_subprocess(eff_stage["module"], h_argv,
+                                                           extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8", **single_gpu_env})
+                        except QuantizeError as e:
+                            return _fail_stage(sname, str(e))
+                    elif sname == "convert":
+                        req_loop_b = int(stage.get("looped_scratch_bytes") or 0)
+                        if req_loop_b > 0 and not (work_dir / "state.json").is_file():
+                            free_b = _free_disk_bytes(work_dir)
+                            if free_b is not None and req_loop_b > 0.95 * free_b:
+                                return _fail_stage(
+                                    sname,
+                                    f"looped convert requires ~{req_loop_b / 1e9:.1f} GB scratch disk for work/loop + streams "
+                                    f"under {work_dir}, but only {free_b / 1e9:.1f} GB is free. "
+                                    f"Point --work to a larger filesystem or reduce --calib-rows.",
+                                )
+                        if lock_fd is not None:
+                            from fitq.convert.runtime.workers import clear_foreign_claims
+                            cleared = clear_foreign_claims(work_dir)
+                            if cleared:
+                                hosts = ", ".join(sorted({h for _, h in cleared}))
+                                print(
+                                    f"[fitq quantize] cleared {len(cleared)} orphaned claim(s) from prior container/host ({hosts})",
+                                    flush=True,
+                                )
+                        try:
+                            mg = stage.get("multi_gpu")
+                            if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
+                                rc = _run_moe_lead_workers(
+                                    stage, plan_map_result_path if has_plan_map else None,
+                                    extra_env=ram_env or None, budget_min=left, pass_fds=conv_pass_fds,
+                                )
+                            else:
+                                if mg:
+                                    kind_lbl = "looped model" if mg["mode"] == "looped_single_gpu" else "dense model"
+                                    print(f"[fitq quantize] {kind_lbl}: running convert on GPU {mg['gpus'][0]} "
+                                          f"(H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)", flush=True)
+                                stage_argv = (
+                                    _patch_convert_argv_from_plan_map(stage["argv"], plan_map_result_path, required=True,
+                                                                      effort_auto=bool(stage.get("effort_auto", False)))
+                                    if has_plan_map else stage["argv"]
+                                )
+                                env_c = ({**ram_env, **_gpu_env(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None))
+                                if left is not None:
+                                    stage_argv = _argv_with_budget(stage_argv, "--budget-min", left)
+                                rc = _run_stage_subprocess(
+                                    stage["module"], stage_argv, extra_env=env_c, pass_fds=conv_pass_fds,
+                                )
+                        except QuantizeError as e:
+                            return _fail_stage(sname, str(e))
+                    else:
+                        rc = _run_stage_subprocess(stage["module"], stage["argv"],
+                                                   extra_env=(dict(single_gpu_env) or None) if sname == "sensitivity" else (ram_env or None))
+
+                    if rc == 0:
+                        state["stages"][sname] = {"state": StageState.DONE.value, "rc": 0}
+                        if state_path.parent.exists() or idx + 1 < len(stages):
+                            _write_pipeline_state(state_path, state)
+                    elif rc == 3:
+                        state["stages"][sname] = {"state": StageState.PAUSED.value, "rc": 3}
+                        _write_pipeline_state(state_path, state)
+                        print(f"[fitq quantize] stage {sname} paused (resumable, exit 3)", file=sys.stderr)
+                        return 3
+                    else:
+                        state["stages"][sname] = {"state": StageState.FAILED.value, "rc": int(rc)}
+                        _write_pipeline_state(state_path, state)
+                        print(f"[fitq quantize] stage {sname} exited with code {rc}", file=sys.stderr)
+                        return rc
+
+            if not plan.get("keep_work", False) and work_dir.is_dir():
+                protected_inputs: list[Path | str] = [plan["model"]]
+                for raw_t in (a.text or ()):
+                    for _cat, src in text_ingest.parse_text_specs(raw_t):
+                        if not text_ingest.is_hf_dataset_spec(src):
+                            protected_inputs.append(src)
+                protected_inputs.extend(p for p in (a.hout, a.sensitivity, a.width_map) if p)
+                if a.coverage and a.coverage not in ("none", "auto") and Path(a.coverage).exists():
+                    protected_inputs.append(a.coverage)
+                if a.model_settings and Path(a.model_settings).exists():
+                    protected_inputs.append(a.model_settings)
+                if _is_safe_work_dir_to_delete(work_dir, out_dir, protected_paths=protected_inputs):
+                    resolved_work = work_dir.resolve()
+                    trash_dir = resolved_work.with_name(f".{resolved_work.name}.cleanup.{os.getpid()}.{time.time_ns()}")
+                    try:
+                        resolved_work.rename(trash_dir)
+                        cleanup_dir = trash_dir
+                    except OSError as e:
+                        print(
+                            f"[fitq quantize] warning: could not stage {work_dir} for cleanup ({e}); retaining work dir",
+                            file=sys.stderr,
+                        )
+                else:
+                    print(f"[fitq quantize] warning: skipping work dir cleanup because --out or an input path overlaps or lies inside --work ({work_dir})", file=sys.stderr)
+    except QuantizeError as e:
+        print(f"fitq quantize: {e}", file=sys.stderr)
         return 2
 
-    t_budget0 = time.time()
-    max_hours = getattr(a, "max_hours", None)
-
-    def _budget_left_min() -> float | None:
-        """Minutes left of --max-hours (None: no budget)."""
-        return None if not max_hours else float(max_hours) * 60.0 - (time.time() - t_budget0) / 60.0
-
-    with shm_signal_guard():
-        for idx, stage in enumerate(stages):
-            sname = stage["name"]
-            if ((state.get("stages") or {}).get(sname) or {}).get("state") == StageState.DONE.value:
-                print(f"[fitq quantize] stage={sname} state=done (skipping)", flush=True)
-                continue
-            left = _budget_left_min()
-            if left is not None and left < 1.0:
-                state.setdefault("stages", {})[sname] = {"state": StageState.PAUSED.value, "rc": 3}
-                _write_pipeline_state(state_path, state)
-                print(f"[fitq quantize] --max-hours {max_hours} used up before stage {sname}: paused (exit 3); "
-                      "rerun the same command to resume", file=sys.stderr)
-                return 3
-            state.setdefault("stages", {})[sname] = {"state": StageState.RUNNING.value, "rc": None}
-            _write_pipeline_state(state_path, state)
-            print(f"[fitq quantize] stage={sname} module={stage['module']}", flush=True)
-
-            if sname == "ingest":
-                rc = _run_ingest_stage(stage)
-            elif sname == "plan_map":
-                rc = _run_plan_map_stage(stage)
-            elif sname == "sensitivity" and "multi_gpu" in stage:
-                rc = _run_parallel_shard_merge(stage, extra_env=ram_env or None)
-            elif sname == "hout":
-                saved_hout = state.get("hout_exec_plan")
-                try:
-                    if isinstance(saved_hout, dict) and saved_hout.get("name") == "hout":
-                        eff_stage = saved_hout
-                    else:
-                        if stage.get("disk_error"):
-                            raise QuantizeError(str(stage["disk_error"]))
-                        eff_stage = _patch_hout_rows_from_ingest(stage, work_dir / "calib") if has_ingest else stage
-                        state["hout_exec_plan"] = eff_stage
-                        _write_pipeline_state(state_path, state)
-                    if a.hout_segment is not None:
-                        eff_stage = _hout_stage_with_segment(eff_stage, str(a.hout_segment))
-                    if "multi_gpu" in eff_stage:
-                        rc = _run_parallel_shard_merge(
-                            eff_stage, extra_env={**ram_env, "CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
-                            keep_work=bool(plan.get("keep_work", False)),
-                            deadline=None if left is None else time.time() + left * 60.0,
-                        )
-                    else:
-                        h_argv = (_argv_with_budget(eff_stage["argv"], "--max-minutes", left) if left is not None
-                                  else eff_stage["argv"])
-                        rc = _run_stage_subprocess(eff_stage["module"], h_argv,
-                                                   extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8", **single_gpu_env})
-                except QuantizeError as e:
-                    return _fail_stage(sname, str(e))
-            elif sname == "convert":
-                req_loop_b = int(stage.get("looped_scratch_bytes") or 0)
-                if req_loop_b > 0:
-                    c_argv_p = stage.get("argv") or []
-                    conv_work_p = (Path(c_argv_p[c_argv_p.index("--work") + 1])
-                                   if ("--work" in c_argv_p and c_argv_p.index("--work") + 1 < len(c_argv_p)) else work_dir)
-                    if not (conv_work_p / "state.json").is_file():
-                        free_b = _free_disk_bytes(conv_work_p)
-                        if free_b is not None and req_loop_b > 0.95 * free_b:
-                            return _fail_stage(
-                                sname,
-                                f"looped convert requires ~{req_loop_b / 1e9:.1f} GB scratch disk for work/loop + streams "
-                                f"under {conv_work_p}, but only {free_b / 1e9:.1f} GB is free. "
-                                f"Point --work to a larger filesystem or reduce --calib-rows.",
-                            )
-                try:
-                    mg = stage.get("multi_gpu")
-                    if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
-                        rc = _run_moe_lead_workers(
-                            stage, plan_map_result_path if has_plan_map else None,
-                            extra_env=ram_env or None, budget_min=left,
-                        )
-                    else:
-                        if mg:
-                            kind_lbl = "looped model" if mg["mode"] == "looped_single_gpu" else "dense model"
-                            print(f"[fitq quantize] {kind_lbl}: running convert on GPU {mg['gpus'][0]} "
-                                  f"(H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)", flush=True)
-                        stage_argv = (
-                            _patch_convert_argv_from_plan_map(stage["argv"], plan_map_result_path, required=True,
-                                                              effort_auto=bool(stage.get("effort_auto", False)))
-                            if has_plan_map else stage["argv"]
-                        )
-                        env_c = ({**ram_env, **_gpu_env(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None))
-                        if left is not None:
-                            stage_argv = _argv_with_budget(stage_argv, "--budget-min", left)
-                        rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=env_c)
-                except QuantizeError as e:
-                    return _fail_stage(sname, str(e))
-            else:
-                rc = _run_stage_subprocess(stage["module"], stage["argv"],
-                                           extra_env=(dict(single_gpu_env) or None) if sname == "sensitivity" else (ram_env or None))
-
-            if rc == 0:
-                state["stages"][sname] = {"state": StageState.DONE.value, "rc": 0}
-                if state_path.parent.exists() or idx + 1 < len(stages):
-                    _write_pipeline_state(state_path, state)
-            elif rc == 3:
-                state["stages"][sname] = {"state": StageState.PAUSED.value, "rc": 3}
-                _write_pipeline_state(state_path, state)
-                print(f"[fitq quantize] stage {sname} paused (resumable, exit 3)", file=sys.stderr)
-                return 3
-            else:
-                state["stages"][sname] = {"state": StageState.FAILED.value, "rc": int(rc)}
-                _write_pipeline_state(state_path, state)
-                print(f"[fitq quantize] stage {sname} exited with code {rc}", file=sys.stderr)
-                return rc
-
-    if not plan.get("keep_work", False) and work_dir.is_dir():
-        protected_inputs: list[Path | str] = [plan["model"]]
-        for raw_t in (a.text or ()):
-            for _cat, src in text_ingest.parse_text_specs(raw_t):
-                if not text_ingest.is_hf_dataset_spec(src):
-                    protected_inputs.append(src)
-        protected_inputs.extend(p for p in (a.hout, a.sensitivity, a.width_map) if p)
-        if a.coverage and a.coverage not in ("none", "auto") and Path(a.coverage).exists():
-            protected_inputs.append(a.coverage)
-        if a.model_settings and Path(a.model_settings).exists():
-            protected_inputs.append(a.model_settings)
-        if _is_safe_work_dir_to_delete(work_dir, out_dir, protected_paths=protected_inputs):
-            shutil.rmtree(work_dir)
-            print(f"[fitq quantize] cleaned up verified work dir {work_dir} (pass --keep-work to retain)", flush=True)
-        else:
-            print(f"[fitq quantize] warning: skipping work dir cleanup because --out or an input path overlaps or lies inside --work ({work_dir})", file=sys.stderr)
+    if cleanup_dir is not None:
+        shutil.rmtree(cleanup_dir)
+        print(f"[fitq quantize] cleaned up verified work dir {work_dir} (pass --keep-work to retain)", flush=True)
     return 0
 
 

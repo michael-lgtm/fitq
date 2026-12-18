@@ -288,6 +288,49 @@ def claim_file(p: Path) -> bool:
         return False
 
 
+def clear_foreign_claims(work: Path) -> list[tuple[Path, str]]:
+    """Remove valid JSON ``.claim`` files under ``work`` whose ``host`` differs from ``platform.node()``.
+
+    Caller MUST hold exclusive local ownership of ``work`` (``fitq quantize`` work lock); never call on a
+    multi-host shared work directory with live remote ``--worker`` processes. Returns ``[(path, foreign_host), ...]``.
+    """
+    import fcntl
+
+    me = platform.node()
+    work = Path(work)
+    dirs: list[Path] = []
+    if (layers := work / "layers").is_dir():
+        dirs.extend(sorted(p for p in layers.glob("*.parts") if p.is_dir()))
+    if (cap := work / "capshard").is_dir():
+        dirs.extend(sorted(p for p in cap.iterdir() if p.is_dir()))
+    removed: list[tuple[Path, str]] = []
+    for d in dirs:
+        claims = sorted(d.glob("*.claim"))
+        if not claims:
+            continue
+        try:
+            with open(d / ".claims.lock", "a") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                try:
+                    for p in claims:
+                        try:
+                            doc = json.loads(p.read_text(encoding="utf-8"))
+                        except (OSError, json.JSONDecodeError):
+                            continue
+                        host = doc.get("host") if isinstance(doc, dict) else None
+                        if isinstance(host, str) and host and host != me:
+                            try:
+                                p.unlink()
+                                removed.append((p, host))
+                            except FileNotFoundError:
+                                pass
+                finally:
+                    fcntl.flock(lk, fcntl.LOCK_UN)
+        except OSError:
+            continue
+    return removed
+
+
 WORKERS_DIR = "workers"   # <work>/workers/<host>.<pid>.json: the run's --worker processes (the pipelined lead's rule)
 
 
