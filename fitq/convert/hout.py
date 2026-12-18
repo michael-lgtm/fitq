@@ -1409,14 +1409,16 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     for l in seq_rev
                 }
                 _run_bwd_pass(fb_caps, write_gout=None, record_fins=False)
+                for cap_fb in fb_caps.values():
+                    cap_fb._detach()
+                lay.clear()
+                free()
                 from fitq.convert.syrk import _symmetrize_inplace, is_gram_psd
                 for l, bad_names in bad_by_l.items():
-                    fb_caps[l]._detach()
                     for bn in bad_names:
-                        log(f"hout: checking FP64 fallback Gram PSD on CPU for layer {l} {bn}")
-                        H64 = _symmetrize_inplace(fb_caps[l].dense.pop(bn)).cpu()
+                        H64 = _symmetrize_inplace(fb_caps[l].dense.pop(bn))
                         H32 = H64.float()
-                        caps[l].dense[bn] = H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64
+                        caps[l].dense[bn] = (H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64).cpu()
                         del H32, H64
                 del fb_caps
                 free()

@@ -503,3 +503,42 @@ def test_three_wave_prefix_carry_preserves_fp32_sum_order_and_guards_overlap(tmp
         except HoutError:
             raised_sec = True
         assert raised_sec, f"malformed manifest seconds {bad_mans} must raise HoutError"
+
+
+def test_sum_file_inplace_matches_same_and_mixed_dtype_promotion_and_verifies_sha(tmp_path: Path):
+    """Streaming SHA-256 + in-place _sum_file must match out-of-place addition bit-for-bit
+    on both same-dtype (FP32+FP32) and mixed-dtype (FP32+FP64) promotion, and reject bad SHA."""
+    from fitq.convert.hout_plan import _sum_file
+
+    a32 = torch.tensor([[1.25, -0.5], [3.0, 0.125]], dtype=torch.float32)
+    b32 = torch.tensor([[0.75, 1.5], [-1.0, 2.0]], dtype=torch.float32)
+    c64 = torch.tensor([[1e-9, -2e-9], [3e-9, 4e-9]], dtype=torch.float64)
+
+    d0, d1, d2 = tmp_path / "s0", tmp_path / "s1", tmp_path / "s2"
+    for d in (d0, d1, d2):
+        d.mkdir()
+    s0 = atomic_hash_torch_save({"dense": {"same": a32, "promo": a32.clone()}}, d0 / "layer000.pt")
+    s1 = atomic_hash_torch_save({"dense": {"same": b32, "promo": c64}}, d1 / "layer000.pt")
+    s2 = atomic_hash_torch_save({"dense": {"same": b32, "promo": b32}}, d2 / "layer000.pt")
+
+    got = _sum_file("layer000.pt", [d0, d1, d2], [s0, s1, s2])
+    assert got["dense"]["same"].dtype == torch.float32
+    assert torch.equal(got["dense"]["same"], (a32 + b32) + b32)
+    assert got["dense"]["promo"].dtype == torch.float64
+    assert torch.equal(got["dense"]["promo"], (a32 + c64) + b32)
+
+    # Planted-fault control: wrong expected SHA-256 must raise HoutError.
+    raised_sha = False
+    try:
+        _sum_file("layer000.pt", [d0], ["0" * 64])
+    except HoutError:
+        raised_sha = True
+    assert raised_sha, "mismatched SHA-256 must raise HoutError"
+
+    # Regression check: hout.py FP64 fallback must clear segment layers before GPU H32/is_gram_psd.
+    hout_src = (Path(__file__).resolve().parents[1] / "fitq" / "convert" / "hout.py").read_text(encoding="utf-8")
+    idx_bwd = hout_src.index("_run_bwd_pass(fb_caps, write_gout=None, record_fins=False)")
+    idx_clr = hout_src.index("lay.clear()", idx_bwd)
+    idx_psd = hout_src.index("is_gram_psd(H32, tol=1e-3, symmetric=True)", idx_bwd)
+    assert idx_bwd < idx_clr < idx_psd, "hout.py must release lay before running fallback is_gram_psd on GPU"
+    assert ".pop(bn)).cpu()" not in hout_src[idx_bwd:idx_psd], "fallback H64 must not move to CPU before is_gram_psd"

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import math
 import os
@@ -365,11 +364,10 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
 
 
 def _load_verified_torch(fp: Path, expected_sha: str) -> dict:
-    """Read a statistics shard ONCE into memory, verify its SHA-256, and deserialize via ``io.BytesIO``."""
-    raw = fp.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != expected_sha:
+    """Stream-verify a statistics shard's SHA-256 without double-buffering, then deserialize on CPU."""
+    if file_sha256(fp) != expected_sha:
         raise HoutError(f"{fp}: sha256 differs from its manifest")
-    return torch.load(io.BytesIO(raw), map_location="cpu")
+    return torch.load(fp, map_location="cpu")
 
 
 def _sum_file(n: str, parts: list, shas: list) -> dict:
@@ -379,13 +377,26 @@ def _sum_file(n: str, parts: list, shas: list) -> dict:
         if acc is None:
             acc = d
             continue
-        for k, v in d["dense"].items():
-            acc["dense"][k] = acc["dense"][k] + v
+        for k in list(d["dense"]):
+            v = d["dense"].pop(k)
+            cur = acc["dense"][k]
+            if cur.dtype == v.dtype:
+                cur.add_(v)
+            else:
+                acc["dense"][k] = cur + v
+            del v
         if "experts" in d:
             ea, eb = acc["experts"], d["experts"]
             for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n"):
-                ea[k] = ea[k] + eb[k]
+                v = eb.pop(k)
+                cur = ea[k]
+                if cur.dtype == v.dtype:
+                    cur.add_(v)
+                else:
+                    ea[k] = cur + v
+                del v
             ea["ntok"] += eb["ntok"]
+        del d
     return acc
 
 
