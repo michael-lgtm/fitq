@@ -1490,12 +1490,9 @@ def _work_dir_lock(work_dir: Path):
         raise QuantizeError(f"cannot lock work directory {work_dir}: {e}") from None
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        raise QuantizeError(f"work directory {work_dir} is already in use by another live fitq quantize process") from None
     except OSError as e:
         os.close(fd)
-        if e.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+        if isinstance(e, BlockingIOError) or e.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
             raise QuantizeError(f"work directory {work_dir} is already in use by another live fitq quantize process") from None
         if e.errno in (errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS):
             yield None
