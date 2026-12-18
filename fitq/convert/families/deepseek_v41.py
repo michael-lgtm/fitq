@@ -763,8 +763,6 @@ class DeepSeekV41Arch(FamilyAdapter):
             for l in engram_layers:
                 if l in self._engram_row_cache:
                     continue
-                if max_bytes is not None and max_bytes > 0 and (int(max_bytes) // row_bytes) <= 0:
-                    continue
                 lhi = self.engram_layout.layer_ids.index(l)
                 parts = [self.engram_hasher.hash_layer(ids, lhi).reshape(-1) for ids in ids_list if ids is not None]
                 if not parts:
@@ -790,9 +788,13 @@ class DeepSeekV41Arch(FamilyAdapter):
         from fitq.format.blockfp_gpu import dequant_mxfp4_batch
         return dequant_mxfp4_batch(data_list, scale_list, device=self.dev, dtype=self.dtype)
 
-    def read_layer(self, l: int, pool=None) -> dict:
+    def read_layer(self, l: int, pool=None, *, skip_routed_experts: bool = False) -> dict:
         p = self.layer_prefix(l)
-        names = [k for k in self.layer_names(l) if not k.endswith("engram.embed.weight")]
+        names = [
+            k for k in self.layer_names(l)
+            if not k.endswith("engram.embed.weight")
+            and not (skip_routed_experts and k[len(p):].startswith("ffn.experts."))
+        ]
         rx = re.compile(r"^ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight$")
         mx_names, rest_names = [], []
         for k in names:
@@ -820,13 +822,25 @@ class DeepSeekV41Arch(FamilyAdapter):
             if any(sorted(d) != list(range(E)) for d in mx_parts.values()):
                 raise KeyError(f"layer {l}: mxfp4 ffn.experts indices are not 0..{E - 1}")
             raw["_mxfp4_experts"] = {w: [mx_parts[w][e] for e in range(E)] for w in ("w1", "w3", "w2")}
-        stack_per_expert_tensors(raw, "ffn.experts", l, proj_map={"w1": "gate", "w3": "up", "w2": "down"})
+        if not skip_routed_experts:
+            stack_per_expert_tensors(raw, "ffn.experts", l, proj_map={"w1": "gate", "w3": "up", "w2": "down"})
         return raw
 
     def expert_blocks(self, l: int) -> dict:
         return {}
 
-    def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
+    def build_layer(self, l: int, raw: dict | None = None, *, skip_routed_experts: bool = False) -> nn.Module:
+        if skip_routed_experts:
+            raw = self.read_layer(l, self.read_pool, skip_routed_experts=True) if raw is None else raw
+            with torch.device("meta"):
+                layer = self.new_layer(l)
+            pre_filled = {n for n, _ in layer.named_parameters() if n.startswith("ffn.experts.")}
+            layer, _, _ = fill_module(
+                self, layer, raw, f"layer {l}",
+                optional_zeros=("ffn.gate.bias_vl",), plan_offload=False, pre_filled=pre_filled,
+            )
+            self.patch_layer(layer, l)
+            return layer
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
         mx_exp = raw.get("_mxfp4_experts")
         clean_raw = {k: v for k, v in raw.items() if k != "_mxfp4_experts"}
@@ -854,6 +868,10 @@ class DeepSeekV41Arch(FamilyAdapter):
         self._bind_experts(layer, l, offload_names, chunk_size)
         self.patch_layer(layer, l)
         return layer
+
+    def build_dense_rounding_layer(self, l: int) -> nn.Module:
+        """Materialize the dense weights for rounding from captured statistics, without the routed expert banks."""
+        return self.build_layer(l, skip_routed_experts=True)
 
     def embed(self, ids: torch.Tensor) -> torch.Tensor:
         bsz, seqlen = ids.shape

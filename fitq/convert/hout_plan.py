@@ -421,18 +421,11 @@ def _merge_seconds(mans: list[dict]):
     if not vals:
         return 0.0
     if all(isinstance(v, dict) for v in vals):
-        keys: list[str] = []
-        for v in vals:
-            for k in v:
-                if k not in keys:
-                    keys.append(k)
-        return {
-            k: [x for v in vals for x in (v.get(k) if isinstance(v.get(k), list) else ([v[k]] if k in v and v[k] is not None else []))]
-            for k in keys
-        }
-    if all(isinstance(v, (int, float)) for v in vals):
+        keys = dict.fromkeys(k for v in vals for k in v)
+        return {k: [x for v in vals for x in v.get(k, ())] for k in keys}
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
         return round(sum(float(v) for v in vals), 2)
-    return vals
+    raise HoutError(f"hout merge: inconsistent manifest seconds types: {[type(v).__name__ for v in vals]}")
 
 
 def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text: dict, seed: int, labels: int,
@@ -542,8 +535,18 @@ def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int 
                                     + str(out.name).encode() + b'"}')
                     os.replace(tmp, f)
 
+    def _check_ready_manifests() -> list | None:
+        mans = [json.loads((p / "manifest.json").read_text()) if (p / "manifest.json").exists() else None
+                for p in parts]
+        if all(m is not None for m in mans):
+            _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask, valid_mask=valid_mask, row0=row0)
+            return mans
+        return None
+
+    _check_ready_manifests()
     stub_done()
     while True:
+        _check_ready_manifests()
         have = [_block_files(p, w) for p, w in zip(parts, works)]
         ready = sorted(set.intersection(*[set(h) for h in have]) - set(fol["merged"]), reverse=True) if have else []
         shas_of = {n: [h[n] for h in have] for n in ready}
@@ -557,10 +560,8 @@ def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int 
             log(f"hout follow: {n} merged from {len(parts)} blocks")
 
         _merge_files(out, [(n, parts, shas_of[n]) for n in ready], procs, landed)
-        mans = [json.loads((p / "manifest.json").read_text()) if (p / "manifest.json").exists() else None
-                for p in parts]
-        if all(m is not None for m in mans):
-            _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask, valid_mask=valid_mask, row0=row0)
+        mans = _check_ready_manifests()
+        if mans is not None:
             if set(mans[0]["files"]) - set(fol["merged"]):
                 continue
             for n in mans[0]["files"]:
@@ -636,7 +637,7 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
         hout_acc_bytes=hout_acc_bytes, max_gram_dim=max_gram_dim,
     )
     per_layer_est = max(1, int(layer_bytes * 2.5), int(layer_bytes * 1.25) + int(hout_acc_bytes * 1.10))
-    peak_scratch = 3 * max_gram_dim * max_gram_dim * 8
+    peak_scratch = 2 * max_gram_dim * max_gram_dim * 4
     log(f"hout: --segment auto -> {seg} layers (free VRAM {free_bytes / 2 ** 30:.1f} GiB, "
         f"est {per_layer_est / 2 ** 30:.2f} GiB/layer [weights {layer_bytes / 2 ** 30:.2f} + "
         f"H_out {hout_acc_bytes / 2 ** 30:.2f}], peak Gram scratch {peak_scratch / 2 ** 30:.2f} GiB)")

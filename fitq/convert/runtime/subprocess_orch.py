@@ -279,8 +279,18 @@ def is_safe_work_dir(
     return True
 
 
-def has_valid_hout_manifest(out_dir: Path | None) -> bool:
-    """Return True iff ``out_dir/manifest.json`` exists on disk and parses as a JSON object."""
+def _parse_span(row_range: str | None) -> tuple[int, int] | None:
+    if not row_range or ":" not in str(row_range):
+        return None
+    try:
+        a, b = (int(x) for x in str(row_range).split(":", 1))
+    except ValueError:
+        return None
+    return (a, b) if 0 <= a < b else None
+
+
+def has_valid_hout_manifest(out_dir: Path | None, *, expected_row_range: str | None = None) -> bool:
+    """Return True iff ``out_dir/manifest.json`` exists, parses as a JSON object, and matches ``expected_row_range``."""
     if out_dir is None:
         return False
     man_p = out_dir / "manifest.json"
@@ -290,7 +300,18 @@ def has_valid_hout_manifest(out_dir: Path | None) -> bool:
         data = json.loads(man_p.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    return isinstance(data, dict)
+    if not isinstance(data, dict):
+        return False
+    if expected_row_range is not None:
+        span = _parse_span(expected_row_range)
+        if span is None:
+            return False
+        try:
+            got_r0, got_rows = int(data.get("row0", 0)), int(data.get("rows", -1))
+        except (TypeError, ValueError):
+            return False
+        return got_r0 == span[0] and got_rows == (span[1] - span[0])
+    return True
 
 
 def _extract_flag_value(argv: list[str], flag: str, default: str | None = None) -> str | None:
@@ -520,9 +541,8 @@ def _replace_merge_argv(
     *,
     out_dir: Path | None = None,
     row_range: str | None = None,
-    merge_procs: int | None = None,
 ) -> list[str]:
-    """Return ``merge_argv`` with its ``--merge`` input list replaced (and optional ``--out`` / ``--row-range`` / ``--merge-procs``)."""
+    """Return ``merge_argv`` with its ``--merge`` input list replaced (and optional ``--out`` / ``--row-range``)."""
     out = list(argv)
     if "--merge" in out:
         m0 = out.index("--merge") + 1
@@ -534,29 +554,23 @@ def _replace_merge_argv(
         out = _rewrite_flag_value(out, "--out", str(out_dir))
     if row_range is not None:
         out = _rewrite_flag_value(out, "--row-range", str(row_range))
-    if merge_procs is not None:
-        out = _rewrite_flag_value(out, "--merge-procs", str(int(merge_procs)))
     return out
 
 
-def _wave_row_range(wave_shards: list[dict[str, Any]]) -> str | None:
-    """Return contiguous ``r0:r1`` covering ``wave_shards`` or ``None`` if unavailable/non-contiguous."""
+def _wave_row_span(wave_shards: list[dict[str, Any]]) -> tuple[int, int] | None:
+    """Return contiguous ``(r0, r1)`` covering ``wave_shards`` or ``None`` if unavailable/non-contiguous."""
     spans: list[tuple[int, int]] = []
     for sh in wave_shards:
-        rr = sh.get("row_range")
-        if not rr or ":" not in str(rr):
+        sp = _parse_span(sh.get("row_range"))
+        if sp is None:
             return None
-        try:
-            a, b = (int(x) for x in str(rr).split(":", 1))
-        except ValueError:
-            return None
-        spans.append((a, b))
+        spans.append(sp)
     if not spans:
         return None
     for (_, prev_b), (cur_a, _) in zip(spans, spans[1:]):
         if prev_b != cur_a:
             return None
-    return f"{spans[0][0]}:{spans[-1][1]}"
+    return (spans[0][0], spans[-1][1])
 
 
 def run_parallel_shard_merge(
@@ -659,10 +673,16 @@ def run_parallel_shard_merge(
                 return rc_clean
 
         has_follow_state = bool(is_hout and merge_out_dir is not None and (merge_out_dir / "follow.json").is_file())
+        wave_spans = [_wave_row_span(ws) for ws in waves] if is_hout else []
+        waves_contiguous = (
+            bool(wave_spans)
+            and all(sp is not None for sp in wave_spans)
+            and all(wave_spans[i - 1][1] == wave_spans[i][0] for i in range(1, len(wave_spans)))  # type: ignore[index]
+        )
         can_wave_fold = bool(
             is_hout and len(waves) > 1 and not keep_work and "--merge" in merge_argv
-            and merge_out_dir is not None
-            and all(sh.get("out") and _wave_row_range(ws) is not None for ws in waves for sh in ws)
+            and merge_out_dir is not None and waves_contiguous
+            and all(sh.get("out") for ws in waves for sh in ws)
         )
         merge_mode = (
             MergeMode.FOLLOW_CONSUME
@@ -679,20 +699,51 @@ def run_parallel_shard_merge(
         wave_fold_dirs: list[Path] = []
         eff_merge_argv = list(merge_argv)
 
-        for w_idx, wave_shards in enumerate(waves):
+        start_wave = 0
+        if can_wave_fold:
+            assert merge_out_dir is not None
+            first_r0 = wave_spans[0][0]  # type: ignore[index]
+            highest_folded: int | None = None
+            for k in range(len(waves) - 1):
+                wf_k = merge_out_dir.parent / f"hout_wave_{k}"
+                exp_rr_k = f"{first_r0}:{wave_spans[k][1]}"  # type: ignore[index]
+                if (wf_k / "manifest.json").is_file():
+                    if not has_valid_hout_manifest(wf_k, expected_row_range=exp_rr_k):
+                        raise error_cls(
+                            f"hout wave fold {wf_k}: existing manifest does not match expected row range "
+                            f"{exp_rr_k}; use a fresh --work directory"
+                        )
+                    highest_folded = k
+            if highest_folded is not None:
+                wf_hi = merge_out_dir.parent / f"hout_wave_{highest_folded}"
+                wf_res = wf_hi.resolve()
+                wave_fold_dirs.append(wf_hi)
+                for k in range(highest_folded + 1):
+                    for sh in waves[k]:
+                        if sh.get("out") and (s_p := Path(sh["out"])).is_dir():
+                            s_res = s_p.resolve()
+                            if s_res != wf_res and s_res not in wf_res.parents:
+                                shutil.rmtree(s_p, ignore_errors=True)
+                    if k < highest_folded and (old_wf := merge_out_dir.parent / f"hout_wave_{k}").is_dir():
+                        shutil.rmtree(old_wf, ignore_errors=True)
+                folded_merge_inputs = [str(wf_hi)]
+                start_wave = highest_folded + 1
+                print(f"[fitq quantize] stage={stage['name']} waves 1..{highest_folded + 1}/{len(waves)} "
+                      f"already folded -> {wf_hi} (skipping)", flush=True)
+
+        for w_idx in range(start_wave, len(waves)):
+            wave_shards = waves[w_idx]
             is_last_wave = (w_idx == len(waves) - 1)
             wave_fold_dir: Path | None = None
-            if can_wave_fold and not is_last_wave and len(wave_shards) > 1:
+            fold_inputs: list[str] = []
+            cum_rr: str | None = None
+            if can_wave_fold and not is_last_wave:
                 assert merge_out_dir is not None
-                wave_fold_dir = merge_out_dir.parent / f"hout_wave_{w_idx}"
-                wave_fold_dirs.append(wave_fold_dir)
-                if has_valid_hout_manifest(wave_fold_dir):
-                    for sh in wave_shards:
-                        if sh.get("out") and (s_p := Path(sh["out"])).is_dir():
-                            shutil.rmtree(s_p, ignore_errors=True)
-                    folded_merge_inputs.append(str(wave_fold_dir))
-                    print(f"[fitq quantize] stage={stage['name']} wave={w_idx + 1}/{len(waves)} already folded -> {wave_fold_dir} (skipping)", flush=True)
-                    continue
+                fold_inputs = [*folded_merge_inputs, *(str(sh["out"]) for sh in wave_shards)]
+                if len(fold_inputs) > 1:
+                    wave_fold_dir = merge_out_dir.parent / f"hout_wave_{w_idx}"
+                    wave_fold_dirs.append(wave_fold_dir)
+                    cum_rr = f"{wave_spans[0][0]}:{wave_spans[w_idx][1]}"  # type: ignore[index]
             if can_wave_fold and is_last_wave:
                 eff_merge_argv = _replace_merge_argv(
                     merge_argv, [*folded_merge_inputs, *(str(sh["out"]) for sh in wave_shards)]
@@ -710,10 +761,9 @@ def run_parallel_shard_merge(
             wave_follow_proc: subprocess.Popen | None = None
             wave_merge_argv: list[str] | None = None
             if wave_fold_dir is not None:
-                w_rr = _wave_row_range(wave_shards)
-                assert w_rr is not None
+                assert cum_rr is not None
                 wave_merge_argv = _replace_merge_argv(
-                    merge_argv, [str(sh["out"]) for sh in wave_shards], out_dir=wave_fold_dir, row_range=w_rr,
+                    merge_argv, fold_inputs, out_dir=wave_fold_dir, row_range=cum_rr,
                 )
             try:
                 for sh in wave_shards:
@@ -797,17 +847,20 @@ def run_parallel_shard_merge(
                     wave_rc = _run(mod, [*wf_idle, "--follow", "--consume", "--poll-sec", "5", "--max-minutes", "0"], extra_env=extra_env)
                 if wave_rc != 0:
                     return wave_rc
-                if has_valid_hout_manifest(wave_fold_dir):
-                    wf_res, w_removed = wave_fold_dir.resolve(), 0
-                    for sh in wave_shards:
-                        if sh.get("out") and (s_p := Path(sh["out"])).is_dir():
-                            s_res = s_p.resolve()
-                            if s_res != wf_res and s_res not in wf_res.parents:
-                                shutil.rmtree(s_p, ignore_errors=True)
-                                w_removed += 1
-                    print(f"[fitq quantize] folded hout wave {w_idx + 1}/{len(waves)} into {wave_fold_dir} "
-                          f"and cleaned up {w_removed} shard dir(s)", flush=True)
-                folded_merge_inputs.append(str(wave_fold_dir))
+                if not has_valid_hout_manifest(wave_fold_dir, expected_row_range=cum_rr):
+                    raise error_cls(
+                        f"hout wave fold {wave_fold_dir}: missing or mismatched manifest for {cum_rr}"
+                    )
+                wf_res, w_removed = wave_fold_dir.resolve(), 0
+                for src_s in fold_inputs:
+                    if (s_p := Path(src_s)).is_dir():
+                        s_res = s_p.resolve()
+                        if s_res != wf_res and s_res not in wf_res.parents:
+                            shutil.rmtree(s_p, ignore_errors=True)
+                            w_removed += 1
+                print(f"[fitq quantize] folded hout wave {w_idx + 1}/{len(waves)} into {wave_fold_dir} "
+                      f"and cleaned up {w_removed} input dir(s)", flush=True)
+                folded_merge_inputs = [str(wave_fold_dir)]
             elif can_wave_fold and not is_last_wave:
                 folded_merge_inputs.extend(str(sh["out"]) for sh in wave_shards)
 
