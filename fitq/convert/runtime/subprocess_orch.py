@@ -192,8 +192,11 @@ def subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
         if "CUDA_VISIBLE_DEVICES" in extra_env and (shutil.which("hipcc") is not None or Path("/opt/rocm").is_dir()):
             env["HIP_VISIBLE_DEVICES"] = str(extra_env["CUDA_VISIBLE_DEVICES"])
             env.pop("ROCR_VISIBLE_DEVICES", None)
-    if sys.platform == "linux" and shutil.which("hipcc") is None and not Path("/opt/rocm").is_dir():
-        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if sys.platform == "linux":
+        env.setdefault("MALLOC_ARENA_MAX", "2")
+        env.setdefault("MALLOC_MMAP_THRESHOLD_", "131072")
+        if shutil.which("hipcc") is None and not Path("/opt/rocm").is_dir():
+            env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     return env
 
 
