@@ -201,16 +201,31 @@ def subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def run_stage(modname: str, argv: list[str], *, extra_env: dict[str, str] | None = None) -> int:
+def run_stage(
+    modname: str,
+    argv: list[str],
+    *,
+    extra_env: dict[str, str] | None = None,
+    pass_fds: tuple[int, ...] = (),
+) -> int:
     """Execute a pipeline stage module in a clean subprocess (prevents CUDA init contamination across stages)."""
     cmd = [sys.executable, "-m", modname, *argv]
-    return int(subprocess.run(cmd, env=subprocess_env(extra_env)).returncode)
+    kw = {"pass_fds": pass_fds} if pass_fds else {}
+    return int(subprocess.run(cmd, env=subprocess_env(extra_env), **kw).returncode)
 
 
-def spawn_stage(modname: str, argv: list[str], *, extra_env: dict[str, str] | None = None) -> subprocess.Popen:
+def spawn_stage(
+    modname: str,
+    argv: list[str],
+    *,
+    extra_env: dict[str, str] | None = None,
+    pass_fds: tuple[int, ...] = (),
+) -> subprocess.Popen:
     """Spawn a background child subprocess in its own process group for clean teardown of child worker pools."""
     cmd = [sys.executable, "-m", modname, *argv]
-    kw = {"start_new_session": True} if os.name == "posix" else {}
+    kw: dict = {"start_new_session": True} if os.name == "posix" else {}
+    if pass_fds:
+        kw["pass_fds"] = pass_fds
     return subprocess.Popen(cmd, env=subprocess_env(extra_env), **kw)
 
 
