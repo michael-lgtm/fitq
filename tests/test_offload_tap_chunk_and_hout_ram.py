@@ -345,14 +345,11 @@ def test_sparse_attn_pytorch_chunked_checkpoint_parity_and_planted_fault():
         )
 
 
-def test_expert_tap_result_consume_bit_exact_and_releases_fp64(monkeypatch):
+def test_expert_tap_result_consume_bit_exact_and_releases_fp64():
     """ExpertTap.result(consume=True) must match result(consume=False) bit-for-bit on
     every field while releasing the FP64 accumulators immediately to avoid 9+ GiB peaks."""
-    import shutil
-    import sys
     import torch.nn as nn
     from fitq.convert.capture import ExpertTap
-    from fitq.convert.runtime.subprocess_orch import subprocess_env
 
     class _StubExperts(nn.Module):
         def __init__(self, E: int, I: int, D: int, g: torch.Generator):
@@ -388,20 +385,6 @@ def test_expert_tap_result_consume_bit_exact_and_releases_fp64(monkeypatch):
     # Planted-fault control: perturbing tap_keep.R changes output vs got.
     tap_keep.R[0, 0, 0] += 1.0
     assert not torch.equal(tap_keep.result()["R"], got["R"])
-
-    # Subprocess allocator config default (and override preservation) on Linux CUDA.
-    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
-    _orig_is_dir = Path.is_dir
-    monkeypatch.setattr(Path, "is_dir", lambda self: False if str(self) == "/opt/rocm" else _orig_is_dir(self))
-    env_def = subprocess_env({})
-    assert "expandable_segments:True" in env_def.get("PYTORCH_CUDA_ALLOC_CONF", "")
-    env_ovr = subprocess_env({"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"})
-    assert env_ovr["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:128"
-    # Negative control: non-Linux host must not inject Linux-only expandable_segments.
-    monkeypatch.setattr(sys, "platform", "darwin")
-    assert "PYTORCH_CUDA_ALLOC_CONF" not in subprocess_env({})
 
 
 def test_dsv41_engram_chunked_ple_cache_parity_and_cap():
@@ -552,18 +535,15 @@ def test_dsv41_build_dense_rounding_layer_skips_routed_experts():
     assert "ffn.experts.gate_up_proj" in raw_full and "ffn.experts.down_proj" in raw_full
 
 
-def test_linux_glibc_arena_defaults_and_trim_host_heap(monkeypatch):
-    """subprocess_env sets Linux glibc defaults (MALLOC_ARENA_MAX=2, MALLOC_MMAP_THRESHOLD_=131072) without
-    clobbering caller overrides, and free_cuda_mem trims the glibc heap only when collect_gc=True."""
+def test_subprocess_env_allocator_defaults(monkeypatch):
+    """subprocess_env sets Linux CUDA/glibc allocator defaults while preserving overrides and GLIBC_TUNABLES."""
     import os
     import shutil
     import sys
-    from fitq.convert import runner
     from fitq.convert.runtime.subprocess_orch import subprocess_env
 
-    monkeypatch.delenv("MALLOC_ARENA_MAX", raising=False)
-    monkeypatch.delenv("MALLOC_MMAP_THRESHOLD_", raising=False)
-    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    for k in ("MALLOC_ARENA_MAX", "MALLOC_MMAP_THRESHOLD_", "GLIBC_TUNABLES", "PYTORCH_CUDA_ALLOC_CONF"):
+        monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(shutil, "which", lambda _cmd: None)
     _orig_is_dir = Path.is_dir
@@ -574,42 +554,125 @@ def test_linux_glibc_arena_defaults_and_trim_host_heap(monkeypatch):
     assert env_linux["MALLOC_MMAP_THRESHOLD_"] == "131072"
     assert "expandable_segments:True" in env_linux["PYTORCH_CUDA_ALLOC_CONF"]
 
-    # ROCm Linux still gets glibc host-RAM defaults while skipping CUDA-only expandable_segments.
+    # ROCm Linux gets glibc defaults while skipping CUDA-only expandable_segments.
     monkeypatch.setattr(shutil, "which", lambda cmd: "/opt/rocm/bin/hipcc" if cmd == "hipcc" else None)
     env_rocm = subprocess_env({})
     assert env_rocm["MALLOC_ARENA_MAX"] == "2"
     assert env_rocm["MALLOC_MMAP_THRESHOLD_"] == "131072"
     assert "PYTORCH_CUDA_ALLOC_CONF" not in env_rocm
 
-    # Caller overrides (both extra_env and os.environ) must be preserved.
-    env_extra = subprocess_env({"MALLOC_ARENA_MAX": "4", "MALLOC_MMAP_THRESHOLD_": "262144"})
-    assert env_extra["MALLOC_ARENA_MAX"] == "4"
-    assert env_extra["MALLOC_MMAP_THRESHOLD_"] == "262144"
-    monkeypatch.setenv("MALLOC_ARENA_MAX", "8")
-    assert subprocess_env({})["MALLOC_ARENA_MAX"] == "8"
+    # GLIBC_TUNABLES skips legacy MALLOC_* defaults to avoid precedence conflicts.
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    env_tun = subprocess_env({"GLIBC_TUNABLES": "glibc.malloc.arena_max=4"})
+    assert "MALLOC_ARENA_MAX" not in env_tun
+    assert "MALLOC_MMAP_THRESHOLD_" not in env_tun
 
-    # Negative control: non-Linux must not inject Linux glibc env vars.
-    monkeypatch.delenv("MALLOC_ARENA_MAX", raising=False)
+    # Collision check: both inherited os.environ keys overridden by extra_env without mutating parent env.
+    monkeypatch.setenv("MALLOC_ARENA_MAX", "8")
+    monkeypatch.setenv("MALLOC_MMAP_THRESHOLD_", "65536")
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:64")
+    env_col = subprocess_env({
+        "MALLOC_ARENA_MAX": "4",
+        "MALLOC_MMAP_THRESHOLD_": "262144",
+        "PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128",
+    })
+    assert env_col["MALLOC_ARENA_MAX"] == "4"
+    assert env_col["MALLOC_MMAP_THRESHOLD_"] == "262144"
+    assert env_col["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:128"
+    assert os.environ["MALLOC_ARENA_MAX"] == "8"
+    assert os.environ["MALLOC_MMAP_THRESHOLD_"] == "65536"
+    assert os.environ["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:64"
+
+    # Negative control: non-Linux must not inject any Linux-only allocator vars.
+    for k in ("MALLOC_ARENA_MAX", "MALLOC_MMAP_THRESHOLD_", "PYTORCH_CUDA_ALLOC_CONF"):
+        monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(sys, "platform", "darwin")
     env_mac = subprocess_env({})
     assert "MALLOC_ARENA_MAX" not in env_mac
     assert "MALLOC_MMAP_THRESHOLD_" not in env_mac
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in env_mac
 
-    # trim_host_heap() non-Linux and missing-symbol fallbacks + free_cuda_mem gating.
+
+def test_trim_host_heap_binding_and_gc_gate(monkeypatch):
+    """trim_host_heap binds and caches malloc_trim once on Linux, handles missing symbol/OSError/non-Linux
+    cleanly, and free_cuda_mem invokes it only when collect_gc=True."""
+    import ctypes
+    import platform
+    import sys
+    from fitq.convert import runner
+
+    orig_platform = sys.platform
+    cdll_calls: list = []
+    trim_pads: list[int] = []
+    ret_seq = iter([1, 0])
+
+    class _FakeTrim:
+        def __init__(self):
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, pad: int) -> int:
+            trim_pads.append(pad)
+            return next(ret_seq)
+
+    fake_trim = _FakeTrim()
+
+    class _FakeLib:
+        malloc_trim = fake_trim
+
+    def _fake_cdll(name):
+        cdll_calls.append(name)
+        return _FakeLib()
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "CDLL", _fake_cdll)
+    monkeypatch.setattr(runner, "_MALLOC_TRIM_FN", runner._MALLOC_TRIM_UNSET)
+    assert runner.trim_host_heap() is True
+    assert runner.trim_host_heap() is False
+    assert cdll_calls == [None]
+    assert fake_trim.argtypes == [ctypes.c_size_t]
+    assert fake_trim.restype is ctypes.c_int
+    assert trim_pads == [0, 0]
+
+    # Missing symbol (AttributeError, e.g. musl) caches None after one lookup.
+    cdll_calls.clear()
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: (cdll_calls.append(name), object())[1])
     monkeypatch.setattr(runner, "_MALLOC_TRIM_FN", runner._MALLOC_TRIM_UNSET)
     assert runner.trim_host_heap() is False
+    assert runner.trim_host_heap() is False
+    assert cdll_calls == [None]
 
-    calls: list[int] = []
-    monkeypatch.setattr(runner, "_MALLOC_TRIM_FN", lambda pad: (calls.append(pad), 1)[1])
+    # OSError loading process library caches None after one lookup.
+    cdll_calls.clear()
+
+    def _raise_oserror(name):
+        cdll_calls.append(name)
+        raise OSError("dlopen failed")
+
+    monkeypatch.setattr(ctypes, "CDLL", _raise_oserror)
+    monkeypatch.setattr(runner, "_MALLOC_TRIM_FN", runner._MALLOC_TRIM_UNSET)
+    assert runner.trim_host_heap() is False
+    assert runner.trim_host_heap() is False
+    assert cdll_calls == [None]
+
+    # Non-Linux skips CDLL resolution entirely.
+    cdll_calls.clear()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(runner, "_MALLOC_TRIM_FN", runner._MALLOC_TRIM_UNSET)
+    assert runner.trim_host_heap() is False
+    assert cdll_calls == []
+
+    # free_cuda_mem trims only when collect_gc=True.
+    gc_pads: list[int] = []
+    monkeypatch.setattr(runner, "_MALLOC_TRIM_FN", lambda pad: (gc_pads.append(pad), 1)[1])
     runner.free_cuda_mem(torch.device("cpu"), collect_gc=False)
-    assert calls == []
+    assert gc_pads == []
     runner.free_cuda_mem(torch.device("cpu"), collect_gc=True)
-    assert calls == [0]
+    assert gc_pads == [0]
 
-    # Real glibc malloc_trim(0) smoke check when running on Linux.
-    if os.name == "posix" and Path("/proc/self/status").is_file():
-        monkeypatch.setattr(sys, "platform", "linux")
+    # Native glibc check: restore real CDLL/platform and require callable symbol binding (fails on symbol typo).
+    monkeypatch.undo()
+    if orig_platform == "linux" and platform.libc_ver()[0] == "glibc":
         monkeypatch.setattr(runner, "_MALLOC_TRIM_FN", runner._MALLOC_TRIM_UNSET)
-        res = runner.trim_host_heap()
-        assert isinstance(res, bool)
-        assert callable(runner._MALLOC_TRIM_FN) or runner._MALLOC_TRIM_FN is None
+        runner.trim_host_heap()
+        assert callable(runner._MALLOC_TRIM_FN)
