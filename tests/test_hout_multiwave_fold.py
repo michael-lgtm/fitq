@@ -333,3 +333,141 @@ def test_run_parallel_shard_merge_folds_nonfinal_wave_and_resumes_in_place(tmp_p
     )
     assert rc2 == 0
     assert all(ev[0] == "spawn" for ev in events), f"expected wave 0 skip (no run), got {events}"
+
+    # Case C: Mismatched existing hout_wave_0 manifest must raise BEFORE deleting shard dirs.
+    (work / "hout_wave_0").mkdir(parents=True, exist_ok=True)
+    (work / "hout_wave_0" / "manifest.json").write_text(json.dumps({"files": {"layer000.pt": "c"}, "row0": 0, "rows": 54}), encoding="utf-8")
+    (work / "hout_shard_0").mkdir(parents=True, exist_ok=True)
+    raised_mismatch = False
+    try:
+        run_parallel_shard_merge(
+            _mk_stage(),
+            keep_work=False,
+            run_stage_fn=fake_run,
+            spawn_stage_fn=fake_spawn,
+            terminate_procs_fn=lambda _ps: None,
+        )
+    except ValueError:
+        raised_mismatch = True
+    assert raised_mismatch, "mismatched hout_wave_0 manifest must fail loudly"
+    assert (work / "hout_shard_0").is_dir(), "mismatched wave manifest must not delete existing shards"
+
+
+def test_three_wave_prefix_carry_preserves_fp32_sum_order_and_guards_overlap(tmp_path: Path):
+    """3+ wave prefix-carry folding must match flat left-to-right FP32 summation bit-for-bit,
+    resume cleanly after hout_wave_0 is pruned, reject overlapping inputs before stubbing,
+    and reject inconsistent manifest seconds types."""
+    from fitq.convert.hout_plan import _merge_seconds
+
+    g = torch.Generator().manual_seed(314)
+    total_rows, seq_len = 12, 4
+    ids = torch.randint(0, 100, (total_rows, seq_len), generator=g, dtype=torch.int32)
+    kl_mask = torch.ones((total_rows, seq_len), dtype=torch.bool)
+    vm = torch.ones((total_rows, seq_len), dtype=torch.bool)
+    text = {"text_id": "unit3", "ids_sha256": ids_sha256(ids), "rows": total_rows, "base_ids_sha256": ids_sha256(ids)}
+    # Order-sensitive FP32 values: (((16777216 + 0) + 1) + 1) + 0 + 0 == 16777216.0,
+    # whereas independent wave-1 fold (1 + 1 = 2) + 16777216 gives 16777218.0!
+    vals = [16777216.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+    ranges = [(i * 2, (i + 1) * 2) for i in range(6)]
+    ref_shards, fold_shards = [], []
+    for i, ((r0, r1), v) in enumerate(zip(ranges, vals)):
+        payload = {"layer000.pt": {"dense": {"wq": torch.full((2, 2), v, dtype=torch.float32)}}}
+        for root, bucket in ((tmp_path / "ref3", ref_shards), (tmp_path / "fold3", fold_shards)):
+            sdir = root / f"hout_shard_{i}"
+            _write_fake_shard(
+                sdir, ids_slice=ids[r0:r1], kl_slice=kl_mask[r0:r1], vm_slice=vm[r0:r1],
+                row0=r0, text=text, seed=0, layer_payloads=payload,
+            )
+            bucket.append(sdir)
+
+    out_ref = tmp_path / "ref3" / "hout"
+    merge(ref_shards, out_ref, ids, text, seed=0, log=lambda _m: None, procs=1, kl_mask=kl_mask, valid_mask=vm)
+
+    # Prefix-carry fold: wave 0 -> hout_wave_0 (0:4), wave 1 -> hout_wave_1 ([hout_wave_0, s2, s3], 0:8), final -> hout.
+    w0 = tmp_path / "fold3" / "hout_wave_0"
+    merge_follow(fold_shards[:2], w0, ids[0:4], text, seed=0, log=lambda _m: None, consume=True, poll_sec=0.01, procs=1,
+                 kl_mask=kl_mask[0:4], valid_mask=vm[0:4], row0=0)
+    w1 = tmp_path / "fold3" / "hout_wave_1"
+    merge_follow([w0, *fold_shards[2:4]], w1, ids[0:8], text, seed=0, log=lambda _m: None, consume=True, poll_sec=0.01, procs=1,
+                 kl_mask=kl_mask[0:8], valid_mask=vm[0:8], row0=0)
+    out_fold = tmp_path / "fold3" / "hout"
+    merge_follow([w1, *fold_shards[4:6]], out_fold, ids, text, seed=0, log=lambda _m: None, consume=True, poll_sec=0.01, procs=1,
+                 kl_mask=kl_mask, valid_mask=vm, row0=0)
+
+    t_ref = torch.load(out_ref / "layer000.pt", map_location="cpu")["dense"]["wq"]
+    t_fold = torch.load(out_fold / "layer000.pt", map_location="cpu")["dense"]["wq"]
+    assert float(t_ref[0, 0]) == 16777216.0
+    assert torch.equal(t_fold, t_ref), f"3-wave prefix fold diverged: {t_fold} != {t_ref}"
+
+    # Verify orchestrator wires prefix-carry inputs [hout_wave_0, s2, s3] and resumes cleanly when hout_wave_0 is gone.
+    work3 = tmp_path / "orch3"
+    waves3 = [
+        [{"gpu": str(j), "row_range": f"{(2 * w + j) * 2}:{(2 * w + j + 1) * 2}",
+          "out": str(work3 / f"hout_shard_{2 * w + j}"), "wave": w,
+          "argv": ["--out", str(work3 / f"hout_shard_{2 * w + j}")]}
+         for j in range(2)]
+        for w in range(3)
+    ]
+    stage3 = {
+        "name": "hout", "module": "fitq.convert.hout",
+        "multi_gpu": {
+            "mode": "row_range_merge", "waves": waves3, "shards": [sh for ws in waves3 for sh in ws],
+            "merge_argv": ["--model", "/m", "--out", str(work3 / "hout"), "--rows", "12",
+                           "--merge", *(sh["out"] for ws in waves3 for sh in ws)],
+        },
+    }
+    merge_calls: list[list[str]] = []
+
+    class _P3:
+        def wait(self) -> int:
+            return 0
+
+    def _mk_man(argv: list[str]) -> None:
+        out_p = Path(argv[argv.index("--out") + 1])
+        out_p.mkdir(parents=True, exist_ok=True)
+        rr = argv[argv.index("--row-range") + 1] if "--row-range" in argv else "0:12"
+        a_i, b_i = (int(x) for x in rr.split(":", 1))
+        (out_p / "manifest.json").write_text(json.dumps({"row0": a_i, "rows": b_i - a_i, "files": {"layer000.pt": "x"}}), encoding="utf-8")
+
+    def _spawn3(_mod, argv, extra_env=None):
+        if "--merge" in argv:
+            merge_calls.append(list(argv))
+        _mk_man(argv)
+        return _P3()
+
+    rc3 = run_parallel_shard_merge(stage3, keep_work=False, run_stage_fn=lambda _m, av, extra_env=None: (_mk_man(av), 0)[1],
+                                   spawn_stage_fn=_spawn3, terminate_procs_fn=lambda _ps: None)
+    assert rc3 == 0 and len(merge_calls) == 3
+    m1 = merge_calls[1].index("--merge") + 1
+    assert merge_calls[1][m1 : m1 + 3] == [str(work3 / "hout_wave_0"), str(work3 / "hout_shard_2"), str(work3 / "hout_shard_3")]
+    assert merge_calls[1][merge_calls[1].index("--row-range") + 1] == "0:8"
+    assert not (work3 / "hout_wave_0").exists() and not (work3 / "hout_wave_1").exists()
+
+    # Resume when only hout_wave_1 (0:8) exists (hout_wave_0 already pruned): must skip waves 0 & 1 and run only wave 2.
+    (work3 / "hout_wave_1").mkdir(parents=True, exist_ok=True)
+    (work3 / "hout_wave_1" / "manifest.json").write_text(json.dumps({"row0": 0, "rows": 8, "files": {"layer000.pt": "x"}}), encoding="utf-8")
+    merge_calls.clear()
+    rc3_res = run_parallel_shard_merge(stage3, keep_work=False, run_stage_fn=lambda _m, av, extra_env=None: (_mk_man(av), 0)[1],
+                                       spawn_stage_fn=_spawn3, terminate_procs_fn=lambda _ps: None)
+    assert rc3_res == 0 and len(merge_calls) == 1
+    m_res = merge_calls[0].index("--merge") + 1
+    assert merge_calls[0][m_res : m_res + 3] == [str(work3 / "hout_wave_1"), str(work3 / "hout_shard_4"), str(work3 / "hout_shard_5")]
+
+    # Overlapping inputs in merge_follow(consume=True) must raise HoutError BEFORE stubbing input files.
+    ov_out = tmp_path / "ov_out"
+    raised_ov = False
+    try:
+        merge_follow([ref_shards[0], ref_shards[0]], ov_out, ids[0:4], text, seed=0, log=lambda _m: None,
+                     consume=True, poll_sec=0.01, procs=1, kl_mask=kl_mask[0:4], valid_mask=vm[0:4], row0=0)
+    except HoutError:
+        raised_ov = True
+    assert raised_ov, "overlapping merge_follow inputs must raise HoutError"
+    assert not _is_stub(ref_shards[0] / "layer000.pt"), "overlapping inputs must not be stubbed before validation"
+
+    # Mixed seconds types must raise HoutError rather than silently returning raw list.
+    raised_sec = False
+    try:
+        _merge_seconds([{"seconds": {"fwd": [1.0]}}, {"seconds": 2.0}])
+    except HoutError:
+        raised_sec = True
+    assert raised_sec, "mixed manifest seconds types must raise HoutError"

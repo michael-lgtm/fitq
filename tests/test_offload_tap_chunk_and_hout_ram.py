@@ -150,7 +150,7 @@ def test_estimate_hout_segment_terms_excludes_role_experts_kind_packed():
     assert max_g2 == 8192
 
 
-def test_build_hout_waves_plan_honors_max_host_ram_when_offloading(tmp_path: Path):
+def test_build_hout_waves_plan_honors_max_host_ram_when_offloading(tmp_path: Path, monkeypatch):
     """_build_hout_waves_plan keeps all 4 GPUs when experts fit on GPU, and caps parallel
     workers under --max-host-ram when CPU offload is active (always or layer > usable VRAM)."""
     common = dict(
@@ -209,6 +209,19 @@ def test_build_hout_waves_plan_honors_max_host_ram_when_offloading(tmp_path: Pat
     )
     assert plan_dsv41_48g is not None
     assert len(plan_dsv41_48g["waves"][0]) == 2
+
+    # Unknown free VRAM (e.g. ROCm without nvidia-smi): auto MoE charges offload RAM conservatively -> capped to 2.
+    import fitq.convert.runtime.subprocess_orch as so
+    monkeypatch.setattr(so, "query_nvidia_smi_gpus", lambda: {})
+    plan_unknown_vram = _build_hout_waves_plan(
+        **common,
+        max_layer_params=int(13.6e9),
+        offload_mode="auto",
+        max_gram_dim=32768,
+        free_vram_bytes_override=None,
+    )
+    assert plan_unknown_vram is not None
+    assert len(plan_unknown_vram["waves"][0]) == 2
 
     # Direct check of hout_offload_vram_headroom_bytes on _FakeArch (64 GiB stays on GPU; 48 GiB offloads).
     hdr_dsv41 = hout_offload_vram_headroom_bytes(hout_acc_bytes=int(6.94 * (1 << 30)), max_gram_dim=32768)
@@ -331,9 +344,11 @@ def test_sparse_attn_pytorch_chunked_checkpoint_parity_and_planted_fault():
         )
 
 
-def test_expert_tap_result_consume_bit_exact_and_releases_fp64():
+def test_expert_tap_result_consume_bit_exact_and_releases_fp64(monkeypatch):
     """ExpertTap.result(consume=True) must match result(consume=False) bit-for-bit on
     every field while releasing the FP64 accumulators immediately to avoid 9+ GiB peaks."""
+    import shutil
+    import sys
     import torch.nn as nn
     from fitq.convert.capture import ExpertTap
     from fitq.convert.runtime.subprocess_orch import subprocess_env
@@ -374,10 +389,18 @@ def test_expert_tap_result_consume_bit_exact_and_releases_fp64():
     assert not torch.equal(tap_keep.result()["R"], got["R"])
 
     # Subprocess allocator config default (and override preservation) on Linux CUDA.
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    _orig_is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda self: False if str(self) == "/opt/rocm" else _orig_is_dir(self))
     env_def = subprocess_env({})
     assert "expandable_segments:True" in env_def.get("PYTORCH_CUDA_ALLOC_CONF", "")
     env_ovr = subprocess_env({"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"})
     assert env_ovr["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:128"
+    # Negative control: non-Linux host must not inject Linux-only expandable_segments.
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in subprocess_env({})
 
 
 def test_dsv41_engram_chunked_ple_cache_parity_and_cap():
@@ -432,3 +455,92 @@ def test_dsv41_engram_chunked_ple_cache_parity_and_cap():
     table_bad[int(hash_grid[0, 0, 0]), 0] += 5.0
     arch._fetch_engram_rows_np = lambda _lid, u: table_bad[u]
     assert not torch.equal(arch._gather_engram_rows(1, hash_grid), ref)
+
+
+def test_dsv41_build_dense_rounding_layer_skips_routed_experts():
+    """DeepSeekV41Arch.build_dense_rounding_layer must skip reading/materializing routed
+    experts (leaving ffn.experts.* on meta) while materializing all dense/engram weights."""
+    from fitq.convert.families.deepseek_v41 import DeepSeekV41Arch, _EngramLayout
+
+    tc = SimpleNamespace(
+        hidden_size=16,
+        num_hidden_layers=2,
+        hc_mult=2,
+        hc_sinkhorn_iters=2,
+        hc_eps=1e-6,
+        rms_norm_eps=1e-6,
+        num_attention_heads=2,
+        q_lora_rank=8,
+        o_lora_rank=8,
+        o_groups=2,
+        qk_rope_head_dim=4,
+        head_dim=12,
+        index_n_heads=2,
+        index_head_dim=4,
+        index_topk=4,
+        compress_ratios=[0, 0],
+        kv_source_layer_ids=[],
+        index_source_layer_ids=[],
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=8,
+        swiglu_limit=10.0,
+    )
+    engram_layout = _EngramLayout(
+        max_ngram_size=3, layer_ids=(1,), num_embeddings=(32,),
+        primes=(((7, 11), (13, 17)),), n_heads=2, head_dim=4,
+    )
+    arch = object.__new__(DeepSeekV41Arch)
+    arch.tc = tc
+    arch.D = 16
+    arch.dev = "cpu"
+    arch.dtype = torch.bfloat16
+    arch.engram_layout = engram_layout
+    arch.read_pool = None
+    arch.offload_experts = "off"
+    arch.layer_prefix = lambda l: f"model.layers.{l}."
+    arch.patch_layer = lambda _layer, _l: None
+
+    with torch.device("meta"):
+        skel = arch.new_layer(1)
+
+    pfx = "model.layers.1."
+    store: dict[str, torch.Tensor] = {}
+    g = torch.Generator().manual_seed(123)
+    for name, param in skel.named_parameters():
+        if name.startswith("ffn.experts.") or name == "ffn.gate.bias_vl":
+            continue
+        store[pfx + name] = torch.randn(param.shape, generator=g, dtype=torch.float32).to(param.dtype)
+    for e in range(tc.n_routed_experts):
+        store[f"{pfx}ffn.experts.{e}.w1.weight"] = torch.randn(tc.moe_intermediate_size, tc.hidden_size, generator=g)
+        store[f"{pfx}ffn.experts.{e}.w2.weight"] = torch.randn(tc.hidden_size, tc.moe_intermediate_size, generator=g)
+        store[f"{pfx}ffn.experts.{e}.w3.weight"] = torch.randn(tc.moe_intermediate_size, tc.hidden_size, generator=g)
+    store[f"{pfx}engram.embed.weight"] = torch.zeros(32, 4)
+
+    accessed: list[str] = []
+
+    class _FakeCk:
+        def blockfp(self, _k: str):
+            return None
+
+        def get(self, k: str) -> torch.Tensor:
+            accessed.append(k)
+            return store[k]
+
+    arch.ck = _FakeCk()
+    arch.layer_names = lambda _l: list(store.keys())
+
+    dense_blk = arch.build_dense_rounding_layer(1)
+    assert not any("ffn.experts." in k for k in accessed), f"dense build read routed experts: {accessed}"
+    assert not any(k.endswith("engram.embed.weight") for k in accessed)
+    assert dense_blk.ffn.experts.gate_up_proj.is_meta and dense_blk.ffn.experts.down_proj.is_meta
+    assert not dense_blk.attn.wq_b.weight.is_meta
+    assert not dense_blk.engram.wkv.weight.is_meta
+    assert torch.equal(dense_blk.attn.wq_b.weight.data, store[f"{pfx}attn.wq_b.weight"].to(torch.bfloat16))
+    assert torch.equal(dense_blk.engram.wkv.weight.data, store[f"{pfx}engram.wkv.weight"].to(torch.bfloat16))
+
+    # Planted-fault control: full read_layer (skip_routed_experts=False) must read routed experts.
+    accessed.clear()
+    raw_full = arch.read_layer(1, skip_routed_experts=False)
+    assert any("ffn.experts." in k for k in accessed)
+    assert "ffn.experts.gate_up_proj" in raw_full and "ffn.experts.down_proj" in raw_full

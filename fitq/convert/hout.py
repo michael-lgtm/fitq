@@ -1413,9 +1413,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 for l, bad_names in bad_by_l.items():
                     fb_caps[l]._detach()
                     for bn in bad_names:
-                        H64 = _symmetrize_inplace(fb_caps[l].dense.pop(bn))
+                        H64 = _symmetrize_inplace(fb_caps[l].dense.pop(bn)).cpu()
                         H32 = H64.float()
-                        caps[l].dense[bn] = (H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64).cpu()
+                        caps[l].dense[bn] = H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64
                         del H32, H64
                 del fb_caps
                 free()
@@ -1775,21 +1775,25 @@ def _main_impl(argv=None) -> int:
     if valid_mask is not None and bool(valid_mask.all().item()):
         valid_mask = None
 
+    def _slice_row_range(raw_range: str) -> tuple[int, int]:
+        parts = str(raw_range).split(":")
+        if len(parts) != 2:
+            raise HoutError(f"--row-range {raw_range!r}: expected r0:r1 (half-open 0-based row slice)")
+        try:
+            r0_i, r1_i = int(parts[0]), int(parts[1])
+        except ValueError:
+            raise HoutError(f"--row-range {raw_range!r}: r0 and r1 must be integers") from None
+        if not 0 <= r0_i < r1_i <= ids.shape[0]:
+            raise HoutError(f"--row-range {raw_range}: must satisfy 0 <= r0 < r1 <= {ids.shape[0]} rows")
+        return r0_i, r1_i
+
     max_min = None if (a.max_minutes is None or a.max_minutes <= 0) else a.max_minutes
     if a.merge:
         merge_row0 = 0
         if a.block:
             raise HoutError("--block cannot be combined with --merge; use --row-range r0:r1 for partial wave merges")
         if a.row_range:
-            parts = str(a.row_range).split(":")
-            if len(parts) != 2:
-                raise HoutError(f"--row-range {a.row_range!r}: expected r0:r1 (half-open 0-based row slice)")
-            try:
-                merge_row0, merge_r1 = int(parts[0]), int(parts[1])
-            except ValueError:
-                raise HoutError(f"--row-range {a.row_range!r}: r0 and r1 must be integers") from None
-            if not 0 <= merge_row0 < merge_r1 <= ids.shape[0]:
-                raise HoutError(f"--row-range {a.row_range}: must satisfy 0 <= r0 < r1 <= {ids.shape[0]} rows")
+            merge_row0, merge_r1 = _slice_row_range(a.row_range)
             ids = ids[merge_row0:merge_r1].contiguous()
             kl_mask = kl_mask[merge_row0:merge_r1].contiguous() if kl_mask is not None else None
             valid_mask = valid_mask[merge_row0:merge_r1].contiguous() if valid_mask is not None else None
@@ -1821,15 +1825,7 @@ def _main_impl(argv=None) -> int:
                 raise HoutError(f"--block {a.block}: K must be in 0..N-1 and N <= {ids.shape[0]} rows")
             row0, r1 = k * ids.shape[0] // nb, (k + 1) * ids.shape[0] // nb
         else:
-            parts = str(a.row_range).split(":")
-            if len(parts) != 2:
-                raise HoutError(f"--row-range {a.row_range!r}: expected r0:r1 (half-open 0-based row slice)")
-            try:
-                row0, r1 = int(parts[0]), int(parts[1])
-            except ValueError:
-                raise HoutError(f"--row-range {a.row_range!r}: r0 and r1 must be integers") from None
-            if not 0 <= row0 < r1 <= ids.shape[0]:
-                raise HoutError(f"--row-range {a.row_range}: must satisfy 0 <= r0 < r1 <= {ids.shape[0]} rows")
+            row0, r1 = _slice_row_range(a.row_range)
         ids = ids[row0:r1].contiguous()
         kl_mask = kl_mask[row0:r1].contiguous() if kl_mask is not None else None
         valid_mask = valid_mask[row0:r1].contiguous() if valid_mask is not None else None

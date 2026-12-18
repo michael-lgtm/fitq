@@ -441,6 +441,9 @@ def _build_hout_waves_plan(
                 headroom = hout_offload_vram_headroom_bytes(hout_acc_bytes=est_acc, max_gram_dim=g_dim)
                 usable_vram = max(0, int(free_vram) - headroom)
                 will_offload = layer_bf16_b > usable_vram
+            else:
+                # Unknown free VRAM (e.g. ROCm without nvidia-smi): charge offload RAM conservatively.
+                will_offload = True
         per_shard_ram = (6 << 30) + (layer_bf16_b if will_offload else 0)
         ram_budget = max(1, int(int(max_host_ram_bytes) * 0.85))
         n_parallel = min(n_parallel, max(1, ram_budget // per_shard_ram))
