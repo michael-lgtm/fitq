@@ -357,7 +357,7 @@ _MALLOC_TRIM_FN: Any = _MALLOC_TRIM_UNSET
 
 
 def trim_host_heap() -> bool:
-    """Release free glibc arena pages back to the OS on Linux (no-op on non-Linux or musl)."""
+    """Best-effort release of free glibc arena pages back to the OS on Linux (no-op off glibc Linux)."""
     global _MALLOC_TRIM_FN
     fn = _MALLOC_TRIM_FN
     if fn is _MALLOC_TRIM_UNSET:
@@ -383,8 +383,8 @@ def free_cuda_mem(
     min_free_gib: float | None = None,
     collect_gc: bool = True,
 ) -> None:
-    """Release Python cyclic garbage and free glibc arena pages (when ``collect_gc=True``), plus cached CUDA
-    blocks (optionally only when free VRAM falls below ``min_free_gib``)."""
+    """Release Python cyclic garbage and best-effort free glibc arena pages on Linux (when ``collect_gc=True``),
+    plus cached CUDA blocks (optionally only when free VRAM falls below ``min_free_gib``)."""
     if collect_gc:
         gc.collect()
         trim_host_heap()
