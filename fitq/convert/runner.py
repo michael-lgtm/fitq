@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import ctypes
 from dataclasses import dataclass
 import gc
 import inspect
@@ -351,16 +352,42 @@ def same_device(a: torch.device, b: torch.device) -> bool:
     return a.index == b.index
 
 
+_MALLOC_TRIM_UNSET = object()
+_MALLOC_TRIM_FN: Any = _MALLOC_TRIM_UNSET
+
+
+def trim_host_heap() -> bool:
+    """Release free glibc arena pages back to the OS on Linux (no-op on non-Linux or musl)."""
+    global _MALLOC_TRIM_FN
+    fn = _MALLOC_TRIM_FN
+    if fn is _MALLOC_TRIM_UNSET:
+        if sys.platform == "linux":
+            try:
+                cand = ctypes.CDLL(None).malloc_trim
+                cand.argtypes = [ctypes.c_size_t]
+                cand.restype = ctypes.c_int
+                fn = cand
+            except (OSError, AttributeError):
+                fn = None
+        else:
+            fn = None
+        _MALLOC_TRIM_FN = fn
+    if fn is None:
+        return False
+    return bool(fn(0))
+
+
 def free_cuda_mem(
     dev: torch.device | None = None,
     *,
     min_free_gib: float | None = None,
     collect_gc: bool = True,
 ) -> None:
-    """Release Python cyclic garbage (always when ``collect_gc=True``) and cached CUDA blocks
-    (optionally only when free VRAM falls below ``min_free_gib``)."""
+    """Release Python cyclic garbage and free glibc arena pages (when ``collect_gc=True``), plus cached CUDA
+    blocks (optionally only when free VRAM falls below ``min_free_gib``)."""
     if collect_gc:
         gc.collect()
+        trim_host_heap()
     if min_free_gib is not None:
         if dev is None or dev.type != "cuda":
             return

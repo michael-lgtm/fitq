@@ -550,3 +550,66 @@ def test_dsv41_build_dense_rounding_layer_skips_routed_experts():
     raw_full = arch.read_layer(1, skip_routed_experts=False)
     assert any("ffn.experts." in k for k in accessed)
     assert "ffn.experts.gate_up_proj" in raw_full and "ffn.experts.down_proj" in raw_full
+
+
+def test_linux_glibc_arena_defaults_and_trim_host_heap(monkeypatch):
+    """subprocess_env sets Linux glibc defaults (MALLOC_ARENA_MAX=2, MALLOC_MMAP_THRESHOLD_=131072) without
+    clobbering caller overrides, and free_cuda_mem trims the glibc heap only when collect_gc=True."""
+    import os
+    import shutil
+    import sys
+    from fitq.convert import runner
+    from fitq.convert.runtime.subprocess_orch import subprocess_env
+
+    monkeypatch.delenv("MALLOC_ARENA_MAX", raising=False)
+    monkeypatch.delenv("MALLOC_MMAP_THRESHOLD_", raising=False)
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    _orig_is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda self: False if str(self) == "/opt/rocm" else _orig_is_dir(self))
+
+    env_linux = subprocess_env({})
+    assert env_linux["MALLOC_ARENA_MAX"] == "2"
+    assert env_linux["MALLOC_MMAP_THRESHOLD_"] == "131072"
+    assert "expandable_segments:True" in env_linux["PYTORCH_CUDA_ALLOC_CONF"]
+
+    # ROCm Linux still gets glibc host-RAM defaults while skipping CUDA-only expandable_segments.
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/opt/rocm/bin/hipcc" if cmd == "hipcc" else None)
+    env_rocm = subprocess_env({})
+    assert env_rocm["MALLOC_ARENA_MAX"] == "2"
+    assert env_rocm["MALLOC_MMAP_THRESHOLD_"] == "131072"
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in env_rocm
+
+    # Caller overrides (both extra_env and os.environ) must be preserved.
+    env_extra = subprocess_env({"MALLOC_ARENA_MAX": "4", "MALLOC_MMAP_THRESHOLD_": "262144"})
+    assert env_extra["MALLOC_ARENA_MAX"] == "4"
+    assert env_extra["MALLOC_MMAP_THRESHOLD_"] == "262144"
+    monkeypatch.setenv("MALLOC_ARENA_MAX", "8")
+    assert subprocess_env({})["MALLOC_ARENA_MAX"] == "8"
+
+    # Negative control: non-Linux must not inject Linux glibc env vars.
+    monkeypatch.delenv("MALLOC_ARENA_MAX", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    env_mac = subprocess_env({})
+    assert "MALLOC_ARENA_MAX" not in env_mac
+    assert "MALLOC_MMAP_THRESHOLD_" not in env_mac
+
+    # trim_host_heap() non-Linux and missing-symbol fallbacks + free_cuda_mem gating.
+    monkeypatch.setattr(runner, "_MALLOC_TRIM_FN", runner._MALLOC_TRIM_UNSET)
+    assert runner.trim_host_heap() is False
+
+    calls: list[int] = []
+    monkeypatch.setattr(runner, "_MALLOC_TRIM_FN", lambda pad: (calls.append(pad), 1)[1])
+    runner.free_cuda_mem(torch.device("cpu"), collect_gc=False)
+    assert calls == []
+    runner.free_cuda_mem(torch.device("cpu"), collect_gc=True)
+    assert calls == [0]
+
+    # Real glibc malloc_trim(0) smoke check when running on Linux.
+    if os.name == "posix" and Path("/proc/self/status").is_file():
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(runner, "_MALLOC_TRIM_FN", runner._MALLOC_TRIM_UNSET)
+        res = runner.trim_host_heap()
+        assert isinstance(res, bool)
+        assert callable(runner._MALLOC_TRIM_FN) or runner._MALLOC_TRIM_FN is None
