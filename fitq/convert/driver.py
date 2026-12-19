@@ -545,24 +545,47 @@ def main(argv=None):
         resumed = True
         old = json.loads(state_p.read_text())
         if old["sig"] != sig:
+            from fitq.format.header import _HEX64_RE
+
             new_in, old_in = json.loads(json.dumps(sig_inputs, default=str)), old.get("inputs", {})
-            if not isinstance(old_in, dict):
+            old_is_dict = isinstance(old_in, dict)
+            if not old_is_dict:
                 old_in = {}
             diff_keys = {
                 k for k in (set(old_in) | set(new_in))
-                if json.dumps(old_in.get(k), sort_keys=True, default=str)
-                != json.dumps(new_in.get(k), sort_keys=True, default=str)
+                if (k not in old_in) or (k not in new_in)
+                or json.dumps(old_in[k], sort_keys=True, default=str)
+                != json.dumps(new_in[k], sort_keys=True, default=str)
             }
+
+            def _valid_pkg(obj) -> bool:
+                return (
+                    isinstance(obj, dict)
+                    and set(obj) == {"version", "sha256"}
+                    and isinstance(obj.get("version"), str) and bool(obj["version"])
+                    and isinstance(obj.get("sha256"), str) and bool(_HEX64_RE.match(obj["sha256"]))
+                )
+
+            old_sig_valid = (
+                old_is_dict
+                and hashlib.sha256(json.dumps(old_in, sort_keys=True, default=str).encode()).hexdigest() == old.get("sig")
+            )
             if (getattr(a, "allow_converter_upgrade", False)
                     and not (a.swap_proof or a.swap_verify is not None)
-                    and diff_keys == {"package"}):
+                    and old_sig_valid
+                    and set(old_in) == set(new_in)
+                    and diff_keys == {"package"}
+                    and _valid_pkg(old_in.get("package"))
+                    and _valid_pkg(new_in.get("package"))
+                    and old_in["package"]["version"] == new_in["package"]["version"]
+                    and old_in["package"]["sha256"] != new_in["package"]["sha256"]):
                 upgraded = {
-                    "from": old_in.get("package"),
-                    "to": new_in.get("package"),
+                    "from": old_in["package"],
+                    "to": new_in["package"],
                     "converter": converter_version(),
                 }
                 sig = old["sig"]
-                log("converter upgrade accepted (--allow-converter-upgrade): only package hashes differ; "
+                log("converter upgrade accepted (--allow-converter-upgrade): only package digest differs; "
                     "resuming with original run signature")
             else:
                 from fitq.convert.runtime import swap

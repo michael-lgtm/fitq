@@ -487,7 +487,7 @@ FITQ Held-Out Evaluation Report
 | `--trust-remote-code` | off | Allow custom Hub modeling/tokenizer code |
 | `--model-settings` | auto | Explicit custom model settings JSON path |
 | `--work` / `--keep-work` | `<out>.work` / off | Scratch directory location and retention toggle |
-| `--allow-converter-upgrade` | off | Resume an existing `--work` directory after a converter code update when only package hashes differ (any config/recipe/model/text mismatch is still refused) |
+| `--allow-converter-upgrade` | off | Resume an existing `--work` directory after a converter code update when only `package.sha256` differs (original signature stays in `state.json`, so subsequent resumes on the upgraded tree also require this flag; any version/config/recipe/model/text mismatch is still refused) |
 | `--low-disk` | off | Delete each `work/layers/*.pt` immediately after copying into `model.fitq` (disables crash-resume during final assembly; incompatible with `--keep-work`) |
 | `--offload-experts` | `auto` | Within-layer MoE expert CPU offload: `auto` (triggers only when a layer's routed experts exceed GPU VRAM headroom) \| `always` \| `never` |
 | `--expert-source` | `auto` | Offloaded expert host storage on POSIX: `auto` *(uses shared `mmap` when offloading)* \| `mmap` \| `copy` |
