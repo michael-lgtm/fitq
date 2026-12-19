@@ -959,12 +959,10 @@ def _pwrite_all(fd: int, b: memoryview, off: int):
         b, off = b[n:], off + n
 
 
-def _unlink_source_with_sidecars(path) -> None:
-    """Remove a finished work-directory source file, its metadata sidecars, and any FilePart ``.bin`` sidecars."""
+def _unlink_source_with_sidecars(path, extra_paths=()) -> None:
+    """Remove a finished work-directory source file, its metadata sidecars, and exact caller-owned sidecar paths."""
     src = Path(path)
-    targets = [src, plan_sidecar_path(src), Path(str(src) + ".meta.json")]
-    if src.parent.is_dir():
-        targets.extend(src.parent.glob(f"{src.stem}.*.bin"))
+    targets = [src, plan_sidecar_path(src), Path(str(src) + ".meta.json"), *(Path(p) for p in extra_paths)]
     for p in targets:
         try:
             p.unlink(missing_ok=True)
@@ -1039,7 +1037,12 @@ def _put_source(path, tmp: str, base: int, planned: dict, tm: dict, names: Names
     if missing:
         raise HxFormatError(f"{len(missing)} planned tensor(s) not in the source at put, e.g. {missing[:3]}")
     if delete_after:
-        _unlink_source_with_sidecars(path)
+        owned_bins = [
+            Path(v.path)
+            for rec in recs if isinstance(rec, PrepackedRecord)
+            for v in rec.parts.values() if isinstance(v, FilePart)
+        ]
+        _unlink_source_with_sidecars(path, extra_paths=owned_bins)
     return sorted(done)
 
 

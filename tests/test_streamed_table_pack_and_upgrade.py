@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
-import threading
+import subprocess
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,9 +21,9 @@ from safetensors.torch import save_file
 from fitq import quantize as fq
 from fitq.convert import assembly, driver
 from fitq.convert.driver_workers import ChunkStore
+from fitq.format import writer as writer_mod
 from fitq.format.codes import CodeChoice
 from fitq.format.container import (
-    WEIGHTS_NAME,
     DirectWriter,
     FilePart,
     HxFormatError,
@@ -131,8 +134,9 @@ def _make_tiny_cpu_model(root: Path, *, vocab: int = 32, hidden: int = 32, n_lay
     return root
 
 
-def test_file_part_streaming_and_writepool_bit_exact_parity(tmp_path: Path):
-    """Multi-shard pwrite + relative FilePart produces 100% byte-identical .fitq across DirectWriter, Writer, and WritePool."""
+def test_file_part_streaming_and_writepool_bit_exact_parity(tmp_path: Path, monkeypatch):
+    """Multi-shard pwrite + odd multi-chunk FilePart streaming is 100% byte-identical across DirectWriter, Writer, WritePool."""
+    monkeypatch.setattr(writer_mod, "_STREAM_CHUNK_BYTES", 1009)
     names = NAMES_01
     R, d = 640, 64
     g = torch.Generator().manual_seed(123)
@@ -162,6 +166,7 @@ def test_file_part_streaming_and_writepool_bit_exact_parity(tmp_path: Path):
     tdir = tmp_path / "TABLE.parts"
     tdir.mkdir()
     entry, data_key, scale_b, data_b = table_wire_spec(name, (R, d), "int8row", names, role="table")
+    assert scale_b > 1009 and data_b > 1009 and (data_b % 1009) != 0
     scale_p = tdir / "engram.scale.bin"
     data_p = tdir / f"engram.{data_key}.bin"
     with open(scale_p, "wb") as f:
@@ -189,7 +194,7 @@ def test_file_part_streaming_and_writepool_bit_exact_parity(tmp_path: Path):
     loaded = load_source(pt_p)
     write_plan_sidecar(pt_p, loaded, names)
 
-    # DirectWriter with FilePart
+    # DirectWriter with FilePart (multi-chunk streaming + short tail)
     out_dw = tmp_path / "fp_dw.fitq"
     dw2 = DirectWriter(out_dw, names, verify_prepacked=True)
     dw2.plan(loaded[0])
@@ -203,7 +208,7 @@ def test_file_part_streaming_and_writepool_bit_exact_parity(tmp_path: Path):
     sp2.add(loaded[0])
     sp2.close(_base_meta(names))
 
-    # WritePool(procs=1) with plan sidecar + _put_source streaming
+    # WritePool(procs=1) with plan sidecar + _put_source multi-chunk pwrite offset advancement
     out_wp = tmp_path / "fp_wp.fitq"
     dw3 = DirectWriter(out_wp, names, verify_prepacked=True)
     with WritePool(dw3, [pt_p], procs=1, threads=1) as pool:
@@ -225,24 +230,16 @@ def test_file_part_streaming_and_writepool_bit_exact_parity(tmp_path: Path):
 def test_packedrow_chunked_pwrite_matches_encode_table_bytes(tmp_path: Path, monkeypatch, d: int):
     """Chunked pwrite for packedrow (both full pieces and tail ring) matches whole-table _encode_table bit-for-bit."""
     from fitq.format import tables as tbl_mod
+    from fitq.format.header import states_from_symbols
+    from fitq.format.tables import pieces as tbl_pieces
 
     names = NAMES_01
     choice = CodeChoice("t4", "1x")
     R = 300
     g = torch.Generator().manual_seed(42 + d)
-    E = torch.randn(R, d, generator=g, dtype=torch.float32)
+    E_tagged = torch.randn(R, d, generator=g, dtype=torch.float32)
+    E_tagged[:, 0] = torch.arange(R, dtype=torch.float32)
     full_scales = torch.linspace(0.25, 2.0, R, dtype=torch.float16)
-    n_steps = d // choice.V
-    mask = (1 << choice.L) - 1
-    full_states = torch.randint(0, mask + 1, (R, n_steps), generator=g, dtype=torch.int64)
-    # Force valid cyclic states by feeding deterministic states built from the chunk row values
-    row_id_col = torch.arange(R, dtype=torch.float32)
-    E_tagged = E.clone()
-    E_tagged[:, 0] = row_id_col
-
-    # Build valid cyclic tail-biting states per row using symbols -> states so _encode_table accepts them
-    from fitq.format.header import states_from_symbols
-    from fitq.format.tables import pieces as tbl_pieces
 
     def _rand_states(b: int, n_st: int) -> torch.Tensor:
         if choice.pm.is_split:
@@ -338,7 +335,7 @@ def test_file_part_moved_work_dir_relative_resolution(tmp_path: Path):
 
 
 def test_file_part_validation_errors_and_low_disk_sidecar_cleanup(tmp_path: Path):
-    """Missing/truncated FilePart raises HxFormatError; WritePool delete_sources removes .pt, .plan.json, and .bin sidecars."""
+    """Missing/truncated FilePart raises HxFormatError; delete_sources removes only owned .bin sidecars, keeping unrelated siblings."""
     names = NAMES_01
     R, d = 128, 32
     E = torch.randn(R, d, generator=torch.Generator().manual_seed(11))
@@ -348,6 +345,8 @@ def test_file_part_validation_errors_and_low_disk_sidecar_cleanup(tmp_path: Path
     tdir = tmp_path / "TABLE.parts"
     tdir.mkdir()
     scale_p, data_p = tdir / "tbl.scale.bin", tdir / f"tbl.{data_key}.bin"
+    unrelated_p = tdir / "tbl.backup.bin"
+    unrelated_p.write_bytes(b"KEEP_ME")
     for p, nb in ((scale_p, scale_b), (data_p, data_b)):
         with open(p, "wb") as f:
             f.truncate(nb)
@@ -377,7 +376,7 @@ def test_file_part_validation_errors_and_low_disk_sidecar_cleanup(tmp_path: Path
         dw_miss = DirectWriter(tmp_path / "miss.fitq", names)
         dw_miss.plan(load_source(pt_p)[0])
 
-    # Restore and confirm delete_sources cleans .pt, .plan.json, .scale.bin, .u8.bin
+    # Restore and confirm delete_sources cleans owned .pt/.plan.json/.bin ONLY, keeping tbl.backup.bin
     data_p.write_bytes(orig_data)
     out_ok = tmp_path / "ok.fitq"
     dw_ok = DirectWriter(out_ok, names, verify_prepacked=True)
@@ -390,66 +389,190 @@ def test_file_part_validation_errors_and_low_disk_sidecar_cleanup(tmp_path: Path
     assert not plan_sidecar_path(pt_p).exists()
     assert not scale_p.exists()
     assert not data_p.exists()
+    assert unrelated_p.read_bytes() == b"KEEP_ME"
 
 
-def test_encode_tables_sharded_worker_cooperation_and_crash_resume(tmp_path: Path, monkeypatch):
-    """Sharded encode_tables cooperates with work_table_shards, cleans scratch, and repairs missing sidecar on resume."""
+def test_encode_tables_multiprocess_cooperation_crash_safety_and_claim_guards(tmp_path: Path, monkeypatch):
+    """Multi-process shard cooperation, double-crash/shard-size reset safety, and foreign/corrupt claim diagnostics."""
     monkeypatch.setattr(assembly, "TABLE_SHARD_ROWS", 128)
-    work = tmp_path / "work"
-    (work / "layers").mkdir(parents=True)
     name = "model.layers.1.engram.embed.weight"
     E = torch.randn(320, 32, generator=torch.Generator().manual_seed(55), dtype=torch.bfloat16)
+    tensor_path = tmp_path / "table_src.pt"
+    torch.save(E, tensor_path)
     arch = SimpleNamespace(ck=_MemCheckpoint({name: E}))
     st = _FakeSettings()
-    a = SimpleNamespace(table="int8row", table_choice="int8row", expert_workers=True)
-    logs: list[str] = []
+    a_single = SimpleNamespace(table="int8row", table_choice="int8row", expert_workers=False)
+    a_multi = SimpleNamespace(table="int8row", table_choice="int8row", expert_workers=True)
 
-    def _mk_store(s_name: str):
-        return ChunkStore(s_name, work=work, log=logs.append)
+    # 1. Single-process reference bytes
+    work_ref = tmp_path / "work_ref"
+    (work_ref / "layers").mkdir(parents=True)
+    assembly.encode_tables(
+        arch, st, [name], a_single, "cpu", _DummyClock(),
+        lambda s: ChunkStore(s, work=work_ref, log=lambda _m: None), lambda _m: None,
+    )
+    ref_tdir = work_ref / "layers" / "TABLE.parts"
+    ref_scale = (ref_tdir / "embed.scale.bin").read_bytes()
+    ref_u8 = (ref_tdir / "embed.u8.bin").read_bytes()
+    ref_rec = load_source(ref_tdir / "embed.pt")[0]
 
-    # Pre-run a worker thread that races with lead to claim shards once manifest appears
-    worker_did = {"ran": False}
-    stop_ev = threading.Event()
+    # 2. Real separate-process worker claims first shard deterministically, lead finishes remaining shards
+    work_mp = tmp_path / "work_mp"
+    tparts = work_mp / "layers" / "TABLE.parts"
+    tparts.mkdir(parents=True)
+    sdir = tparts / "embed.shards"
+    sdir.mkdir()
+    entry, data_key, scale_b, data_b = table_wire_spec(name, (320, 32), "int8row", NAMES_01, role="table")
+    scale_st = tparts / "embed.scale.bin.staging"
+    data_st = tparts / f"embed.{data_key}.bin.staging"
+    assembly._ensure_staging_file(scale_st, scale_b)
+    assembly._ensure_staging_file(data_st, data_b)
+    (sdir / "manifest.json").write_text(json.dumps({
+        "name": name, "key": "embed", "shape": [320, 32],
+        "scale_staging": scale_st.name, "data_staging": data_st.name,
+        "shard_rows": 128, "n_shards": 3,
+    }), encoding="utf-8")
 
-    def _worker():
-        tparts = work / "layers" / "TABLE.parts"
-        while not stop_ev.is_set():
-            if assembly.work_table_shards(arch, st, a, "cpu", tparts, logs.append, who="worker"):
-                worker_did["ran"] = True
-            stop_ev.wait(0.02)
+    # Spawn a distinct child process to encode exactly shard 0 [0:128] via work_table_shards
+    worker_code = (
+        "import os, sys, torch\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "from fitq.convert import assembly\n"
+        "from fitq.format.container import NAMES_01\n"
+        "E = torch.load(sys.argv[1], weights_only=False)\n"
+        "name = sys.argv[2]\n"
+        "tparts = Path(sys.argv[3])\n"
+        "class _CK:\n"
+        "    blocks = {}\n"
+        "    def shape(self, _k): return tuple(E.shape)\n"
+        "    def dtype(self, _k): return 'BF16'\n"
+        "    def memmap(self, _k): return E.view(torch.uint16).numpy()\n"
+        "class _ST:\n"
+        "    def record_names(self): return NAMES_01.as_dict()\n"
+        "logs = []\n"
+        "assembly.work_table_shards(SimpleNamespace(ck=_CK()), _ST(), "
+        "SimpleNamespace(table='int8row', table_choice='int8row'), 'cpu', tparts, logs.append, who=f'worker-{os.getpid()}')\n"
+        "print(f'CHILD_PID={os.getpid()}')\n"
+        "print('\\n'.join(logs))\n"
+    )
+    # Pre-claim shards 1 and 2 as lead (current PID, alive) so the child process deterministically takes ONLY shard 0!
+    from fitq.convert.runtime.workers import claim_file
+    assert claim_file(tparts / "embed.r128_256.claim")
+    assert claim_file(tparts / "embed.r256_320.claim")
+    proc = subprocess.run(
+        [sys.executable, "-c", worker_code, str(tensor_path), name, str(tparts)],
+        capture_output=True, text=True, check=True,
+    )
+    pid_line = next(l for l in proc.stdout.splitlines() if l.startswith("CHILD_PID="))
+    child_pid = int(pid_line.split("=", 1)[1])
+    assert child_pid != os.getpid()
+    assert f"worker-{child_pid}: table embed shard 1/3 [0:128]" in proc.stdout
+    assert "shard 2/3" not in proc.stdout and "shard 3/3" not in proc.stdout
+    assert (sdir / "r0_128.done").is_file()
+    assert not (sdir / "r128_256.done").exists()
 
-    th = threading.Thread(target=_worker, daemon=True)
-    th.start()
-    try:
-        unique_leaf = assembly.encode_tables(arch, st, [name], a, "cpu", _DummyClock(), _mk_store, logs.append)
-    finally:
-        stop_ev.set()
-        th.join(timeout=5.0)
+    # Now lead runs encode_tables: reuses shard 0 from child process, finishes shards 1 & 2, commits exact bytes
+    lead_logs: list[str] = []
+    assembly.encode_tables(
+        arch, st, [name], a_multi, "cpu", _DummyClock(),
+        lambda s: ChunkStore(s, work=work_mp, log=lead_logs.append), lead_logs.append,
+    )
+    assert any("lead: table embed shard 2/3 [128:256]" in m for m in lead_logs)
+    assert any("lead: table embed shard 3/3 [256:320]" in m for m in lead_logs)
+    assert not any("lead: table embed shard 1/3" in m for m in lead_logs)
+    assert (tparts / "embed.scale.bin").read_bytes() == ref_scale
+    assert (tparts / "embed.u8.bin").read_bytes() == ref_u8
+    assert load_source(tparts / "embed.pt")[0].sha256 == ref_rec.sha256
+    assert plan_sidecar_path(tparts / "embed.pt").is_file()
+    assert not sdir.exists()
+    assert not list(tparts.glob("embed.*.claim"))
 
-    key = assembly.table_key(name, unique_leaf)
-    tparts = work / "layers" / "TABLE.parts"
-    pt_p = tparts / f"{key}.pt"
-    assert pt_p.is_file()
-    assert plan_sidecar_path(pt_p).is_file()
-    assert (tparts / f"{key}.scale.bin").is_file()
-    assert (tparts / f"{key}.u8.bin").is_file()
-    assert not (tparts / f"{key}.shards").exists()
-    assert not list(tparts.glob(f"{key}.s*.claim"))
+    # 3. Planted-fault: crash after tstore.save (missing .plan.json + leftover .shards/.claim) -> repaired cleanly
+    plan_sidecar_path(tparts / "embed.pt").unlink()
+    sdir.mkdir()
+    (sdir / "r0_128.done").write_bytes(b"")
+    (tparts / "embed.r0_128.claim").write_text('{"host":"old","pid":1}', encoding="utf-8")
+    assembly.encode_tables(
+        arch, st, [name], a_multi, "cpu", _DummyClock(),
+        lambda s: ChunkStore(s, work=work_mp, log=lambda _m: None), lambda _m: None,
+    )
+    assert plan_sidecar_path(tparts / "embed.pt").is_file()
+    assert not sdir.exists()
+    assert not list(tparts.glob("embed.*.claim"))
 
-    # Simulate crash right after tstore.save() (missing .plan.json + leftover .shards/ & .claim)
-    plan_sidecar_path(pt_p).unlink()
-    (tparts / f"{key}.shards").mkdir()
-    (tparts / f"{key}.shards" / "s00000.done").write_bytes(b"")
-    (tparts / f"{key}.s00000.claim").write_text('{"host":"old","pid":1}', encoding="utf-8")
+    # 4. Planted-fault (Codex/Opus B1): crash after os.replace before tstore.save -> stale .done MUST NOT commit zeros
+    work_c1 = tmp_path / "work_c1"
+    tp_c1 = work_c1 / "layers" / "TABLE.parts"
+    (tp_c1 / "embed.shards").mkdir(parents=True)
+    # All .done markers remain, staging files were moved away, .pt was never written
+    for r0, r1 in ((0, 128), (128, 256), (256, 320)):
+        (tp_c1 / "embed.shards" / f"r{r0}_{r1}.done").write_bytes(b"")
+    assembly.encode_tables(
+        arch, st, [name], a_multi, "cpu", _DummyClock(),
+        lambda s: ChunkStore(s, work=work_c1, log=lambda _m: None), lambda _m: None,
+    )
+    assert (tp_c1 / "embed.scale.bin").read_bytes() == ref_scale
+    assert (tp_c1 / "embed.u8.bin").read_bytes() == ref_u8
 
-    assembly.encode_tables(arch, st, [name], a, "cpu", _DummyClock(), _mk_store, logs.append)
-    assert plan_sidecar_path(pt_p).is_file()
-    assert not (tparts / f"{key}.shards").exists()
-    assert not list(tparts.glob(f"{key}.s*.claim"))
+    # 5. Planted-fault (Codex B2 / Opus B1): changed TABLE_SHARD_ROWS (128 -> 192) with surviving old manifest & markers
+    work_c2 = tmp_path / "work_c2"
+    tp_c2 = work_c2 / "layers" / "TABLE.parts"
+    (tp_c2 / "embed.shards").mkdir(parents=True)
+    assembly._ensure_staging_file(tp_c2 / "embed.scale.bin.staging", scale_b)
+    assembly._ensure_staging_file(tp_c2 / f"embed.{data_key}.bin.staging", data_b)
+    (tp_c2 / "embed.shards" / "manifest.json").write_text(json.dumps({
+        "name": name, "key": "embed", "shape": [320, 32],
+        "scale_staging": "embed.scale.bin.staging", "data_staging": f"embed.{data_key}.bin.staging",
+        "shard_rows": 128, "n_shards": 3,
+    }), encoding="utf-8")
+    (tp_c2 / "embed.shards" / "r0_128.done").write_bytes(b"")
+    with monkeypatch.context() as mp:
+        mp.setattr(assembly, "TABLE_SHARD_ROWS", 192)
+        assembly.encode_tables(
+            arch, st, [name], a_multi, "cpu", _DummyClock(),
+            lambda s: ChunkStore(s, work=work_c2, log=lambda _m: None), lambda _m: None,
+        )
+    assert (tp_c2 / "embed.scale.bin").read_bytes() == ref_scale
+    assert (tp_c2 / "embed.u8.bin").read_bytes() == ref_u8
+
+    # 6. Planted-fault (Codex B3): foreign-host & malformed claims fail loudly instead of hanging; dead local claim taken over
+    work_c3 = tmp_path / "work_c3"
+    tp_c3 = work_c3 / "layers" / "TABLE.parts"
+    (tp_c3 / "embed.shards").mkdir(parents=True)
+    assembly._ensure_staging_file(tp_c3 / "embed.scale.bin.staging", scale_b)
+    assembly._ensure_staging_file(tp_c3 / f"embed.{data_key}.bin.staging", data_b)
+    (tp_c3 / "embed.shards" / "manifest.json").write_text(json.dumps({
+        "name": name, "key": "embed", "shape": [320, 32],
+        "scale_staging": "embed.scale.bin.staging", "data_staging": f"embed.{data_key}.bin.staging",
+        "shard_rows": 128, "n_shards": 3,
+    }), encoding="utf-8")
+    (tp_c3 / "embed.r0_128.claim").write_text(json.dumps({"host": "other-host.invalid", "pid": 999999}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="foreign-host claim"):
+        assembly.encode_tables(
+            arch, st, [name], a_multi, "cpu", _DummyClock(),
+            lambda s: ChunkStore(s, work=work_c3, log=lambda _m: None), lambda _m: None,
+        )
+    # Corrupt claim -> fails loudly
+    (tp_c3 / "embed.r0_128.claim").write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unreadable claim"):
+        assembly.encode_tables(
+            arch, st, [name], a_multi, "cpu", _DummyClock(),
+            lambda s: ChunkStore(s, work=work_c3, log=lambda _m: None), lambda _m: None,
+        )
+    # Dead local PID claim -> taken over and completes with exact bytes
+    import platform
+    (tp_c3 / "embed.r0_128.claim").write_text(json.dumps({"host": platform.node(), "pid": 99999999}), encoding="utf-8")
+    assembly.encode_tables(
+        arch, st, [name], a_multi, "cpu", _DummyClock(),
+        lambda s: ChunkStore(s, work=work_c3, log=lambda _m: None), lambda _m: None,
+    )
+    assert (tp_c3 / "embed.scale.bin").read_bytes() == ref_scale
+    assert (tp_c3 / "embed.u8.bin").read_bytes() == ref_u8
 
 
 def test_allow_converter_upgrade_gating_and_plan_signature(tmp_path: Path):
-    """--allow-converter-upgrade resumes iff ONLY package hashes differ; plan_signature stays invariant."""
+    """--allow-converter-upgrade resumes iff ONLY package.sha256 differs and old sig matches old inputs."""
     model_dir = _make_tiny_cpu_model(tmp_path / "model")
     tokens_p = tmp_path / "tokens.pt"
     torch.save(torch.randint(0, 32, (2, 16), generator=torch.Generator().manual_seed(3), dtype=torch.int64), tokens_p)
@@ -475,15 +598,16 @@ def test_allow_converter_upgrade_gating_and_plan_signature(tmp_path: Path):
     driver.main(base_argv)
     state_p = work_dir / "state.json"
     orig_state = json.loads(state_p.read_text(encoding="utf-8"))
-    orig_sig = orig_state["sig"]
 
-    # 1. Mutate ONLY package hashes + sig (simulating a converter code upgrade)
+    def _recompute_sig(inputs: dict) -> str:
+        return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest()
+
+    # 1. Mutate ONLY package.sha256 and recompute a valid matching signature
     upgraded_state = json.loads(json.dumps(orig_state))
-    upgraded_state["sig"] = "0" * 64
-    pkg = dict(upgraded_state["inputs"]["package"])
-    first_k = next(iter(pkg))
-    pkg[first_k] = "f" * 64
-    upgraded_state["inputs"]["package"] = pkg
+    old_pkg_sha = "a" * 64 if orig_state["inputs"]["package"]["sha256"] != "a" * 64 else "b" * 64
+    upgraded_state["inputs"]["package"]["sha256"] = old_pkg_sha
+    upgraded_sig = _recompute_sig(upgraded_state["inputs"])
+    upgraded_state["sig"] = upgraded_sig
     state_p.write_text(json.dumps(upgraded_state), encoding="utf-8")
 
     # Without --allow-converter-upgrade -> refused
@@ -493,19 +617,51 @@ def test_allow_converter_upgrade_gating_and_plan_signature(tmp_path: Path):
     # With --allow-converter-upgrade -> accepted, preserves original sig & inputs, records upgrade
     driver.main([*base_argv, "--allow-converter-upgrade"])
     resumed_state = json.loads(state_p.read_text(encoding="utf-8"))
-    assert resumed_state["sig"] == "0" * 64
-    assert resumed_state["inputs"]["package"][first_k] == "f" * 64
+    assert resumed_state["sig"] == upgraded_sig
+    assert resumed_state["inputs"]["package"]["sha256"] == old_pkg_sha
     assert len(resumed_state.get("converter_upgrades", [])) == 1
-    assert resumed_state["converter_upgrades"][0]["from"][first_k] == "f" * 64
+    assert resumed_state["converter_upgrades"][0]["from"]["sha256"] == old_pkg_sha
 
-    # 2. Mutate a non-package key (recipe) -> refused EVEN WITH --allow-converter-upgrade
-    bad_state = json.loads(json.dumps(upgraded_state))
-    bad_state["inputs"]["recipe"] = {**bad_state["inputs"]["recipe"], "damp": 999.0}
-    state_p.write_text(json.dumps(bad_state), encoding="utf-8")
+    # 2. Version-only change (sha256 unchanged) -> refused EVEN WITH --allow-converter-upgrade
+    ver_only = json.loads(json.dumps(orig_state))
+    ver_only["inputs"]["package"]["version"] = "9.9.9"
+    ver_only["sig"] = _recompute_sig(ver_only["inputs"])
+    state_p.write_text(json.dumps(ver_only), encoding="utf-8")
+    with pytest.raises(SystemExit, match="package"):
+        driver.main([*base_argv, "--allow-converter-upgrade"])
+
+    # 3. Missing package object -> refused
+    no_pkg = json.loads(json.dumps(orig_state))
+    no_pkg["inputs"]["package"] = None
+    no_pkg["sig"] = _recompute_sig(no_pkg["inputs"])
+    state_p.write_text(json.dumps(no_pkg), encoding="utf-8")
+    with pytest.raises(SystemExit, match="package"):
+        driver.main([*base_argv, "--allow-converter-upgrade"])
+
+    # 4. Inconsistent old sig vs old inputs -> refused
+    bad_sig = json.loads(json.dumps(upgraded_state))
+    bad_sig["sig"] = "0" * 64
+    state_p.write_text(json.dumps(bad_sig), encoding="utf-8")
+    with pytest.raises(SystemExit, match="package"):
+        driver.main([*base_argv, "--allow-converter-upgrade"])
+
+    # 5. Missing non-package key (e.g. None vs absent) -> refused
+    miss_key = json.loads(json.dumps(upgraded_state))
+    miss_key["inputs"].pop("mtp_code", None)
+    miss_key["sig"] = _recompute_sig(miss_key["inputs"])
+    state_p.write_text(json.dumps(miss_key), encoding="utf-8")
+    with pytest.raises(SystemExit, match="mtp_code"):
+        driver.main([*base_argv, "--allow-converter-upgrade"])
+
+    # 6. Non-package key mutation (recipe) -> refused
+    bad_recipe = json.loads(json.dumps(upgraded_state))
+    bad_recipe["inputs"]["recipe"] = {**bad_recipe["inputs"]["recipe"], "damp": 999.0}
+    bad_recipe["sig"] = _recompute_sig(bad_recipe["inputs"])
+    state_p.write_text(json.dumps(bad_recipe), encoding="utf-8")
     with pytest.raises(SystemExit, match="recipe"):
         driver.main([*base_argv, "--allow-converter-upgrade"])
 
-    # 3. quantize.plan_signature invariance and forwarding to convert argv
+    # 7. quantize.plan_signature invariance and forwarding to convert argv
     text_dir = tmp_path / "calib"
     text_dir.mkdir()
     torch.save(torch.randint(0, 32, (4, 16), dtype=torch.int64), text_dir / "tokens.pt")
@@ -525,4 +681,3 @@ def test_allow_converter_upgrade_gating_and_plan_signature(tmp_path: Path):
     assert fq.plan_signature(p1) == fq.plan_signature(p2)
     conv2 = next(s for s in p2["stages"] if s["name"] == "convert")
     assert "--allow-converter-upgrade" in conv2["argv"]
-    assert orig_sig != "0" * 64

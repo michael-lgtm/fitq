@@ -344,7 +344,8 @@ def parser():
                         "with this tree, then exit")
     p.add_argument("--allow-converter-upgrade", action="store_true",
                    help="allow resuming an existing --work directory after a converter code update when ONLY "
-                        "package hashes differ in state.json (any config, recipe, model, or text mismatch is still refused)")
+                        "package.sha256 differs in state.json (any version, config, recipe, model, or text mismatch "
+                        "is still refused; original signature stays in state.json so later resumes also need this flag)")
     p.add_argument("--stop-before-write", action="store_true",
                    help="exit 4 once all layers are quantized and saved, before assembling model.fitq (rerun the same "
                         "command with --device cpu to assemble without a GPU)")

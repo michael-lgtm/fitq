@@ -287,7 +287,7 @@ def encode_table_range_to_pwrite(
     role: str = "table",
     device="cuda",
     chunk_rows: int | None = None,
-) -> tuple[int, int]:
+) -> None:
     """Encode row range ``[r0, r1)`` of a 2-D table directly into disjoint ``os.pwrite`` byte ranges of
     pre-sized ``scale_path`` and ``data_path`` files (constant host RAM, bit-exact with ``_encode_table``)."""
     import os
@@ -335,7 +335,6 @@ def encode_table_range_to_pwrite(
         if data_fd >= 0:
             os.close(data_fd)
         os.close(scale_fd)
-    return (r1 - r0) * 2, (r1 - r0) * row_data_bytes
 
 
 def rows_values(rec: TableRowsTensor) -> torch.Tensor:

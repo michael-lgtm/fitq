@@ -606,10 +606,54 @@ def _touch_done(path: Path) -> None:
     os.replace(tmp, path)
 
 
+def _table_shard_ranges(R: int, shard_rows: int) -> list[tuple[int, int]]:
+    return [(r0, min(R, r0 + shard_rows)) for r0 in range(0, R, shard_rows)]
+
+
+def _table_shard_tag(r0: int, r1: int) -> str:
+    return f"r{r0}_{r1}"
+
+
 def _cleanup_table_shard_scratch(tparts_dir: Path, key: str) -> None:
     shutil.rmtree(tparts_dir / f"{key}.shards", ignore_errors=True)
+    for cp in tparts_dir.glob(f"{key}.r*_*.claim"):
+        cp.unlink(missing_ok=True)
     for cp in tparts_dir.glob(f"{key}.s*.claim"):
         cp.unlink(missing_ok=True)
+
+
+def _check_blocking_table_claims(tparts_dir: Path, sdir: Path, key: str, ranges: list[tuple[int, int]]) -> None:
+    """Fail loudly if any unfinished shard is blocked by a foreign-host or corrupt claim (preserve live local claims)."""
+    me = platform.node()
+    for r0, r1 in ranges:
+        tag = _table_shard_tag(r0, r1)
+        if (sdir / f"{tag}.done").exists():
+            continue
+        cp = tparts_dir / f"{key}.{tag}.claim"
+        if not cp.exists():
+            continue
+        try:
+            doc = json.loads(cp.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, json.JSONDecodeError) as e:
+            raise RuntimeError(
+                f"table {key} shard [{r0}:{r1}] blocked by unreadable claim {cp} ({e}); "
+                f"verify no live worker owns it and remove {cp} before resuming"
+            ) from None
+        host = doc.get("host") if isinstance(doc, dict) else None
+        pid = doc.get("pid") if isinstance(doc, dict) else None
+        if not isinstance(host, str) or not host or not isinstance(pid, int) or isinstance(pid, bool):
+            raise RuntimeError(
+                f"table {key} shard [{r0}:{r1}] blocked by malformed claim {cp}; "
+                f"verify no live worker owns it and remove {cp} before resuming"
+            )
+        if host != me:
+            raise RuntimeError(
+                f"table {key} shard [{r0}:{r1}] blocked by foreign-host claim {cp} (owner host={host!r}, pid={pid}, "
+                f"current host={me!r}); confirm no live worker is running on {host!r} and remove {cp} "
+                f"(or resume via 'fitq quantize') before retrying"
+            )
 
 
 def work_table_shards(
@@ -642,32 +686,32 @@ def work_table_shards(
         if not key or (only_key is not None and key != only_key) or (tparts_dir / f"{key}.pt").exists():
             continue
         sdir = mp.parent
-        n_shards = int(man["n_shards"])
         R, d = int(man["shape"][0]), int(man["shape"][1])
         shard_rows = int(man["shard_rows"])
         k = str(man["name"])
-        role = str(man.get("role") or "table")
         scale_staging = tparts_dir / str(man["scale_staging"])
         data_staging = tparts_dir / str(man["data_staging"])
+        ranges = _table_shard_ranges(R, shard_rows)
+        n_shards = len(ranges)
         open_shards = [
-            j for j in range(n_shards)
-            if is_claimable(tparts_dir / f"{key}.s{j:05d}.claim", sdir / f"s{j:05d}.done")
+            (j, r0, r1) for j, (r0, r1) in enumerate(ranges)
+            if is_claimable(tparts_dir / f"{key}.{_table_shard_tag(r0, r1)}.claim",
+                            sdir / f"{_table_shard_tag(r0, r1)}.done")
         ]
         if not open_shards:
             continue
         read_rows = _make_table_row_reader(arch, k)
-        for j in open_shards:
+        for j, r0, r1 in open_shards:
             if not mp.is_file() or (tparts_dir / f"{key}.pt").exists():
                 break
-            done_p = sdir / f"s{j:05d}.done"
-            claim_p = tparts_dir / f"{key}.s{j:05d}.claim"
+            tag = _table_shard_tag(r0, r1)
+            done_p = sdir / f"{tag}.done"
+            claim_p = tparts_dir / f"{key}.{tag}.claim"
             if done_p.exists() or not claim_file(claim_p) or done_p.exists():
                 continue
-            r0 = j * shard_rows
-            r1 = min(R, r0 + shard_rows)
             t0 = time.time()
             encode_table_range_to_pwrite(
-                k, (R, d), r0, r1, read_rows, c, scale_staging, data_staging, names, role=role, device=dev
+                k, (R, d), r0, r1, read_rows, c, scale_staging, data_staging, names, role="table", device=dev
             )
             _touch_done(done_p)
             log(f"{who}: table {key} shard {j + 1}/{n_shards} [{r0}:{r1}] ({time.time() - t0:.1f}s)")
@@ -708,7 +752,7 @@ def encode_tables(
                 pt_p = tstore.dir / f"{key}.pt"
                 sdir = tstore.dir / f"{key}.shards"
                 if pt_p.exists():
-                    if not plan_sidecar_path(pt_p).is_file():
+                    if not plan_sidecar_path(pt_p).is_file() and (tstore.dir / f"{key}.scale.bin").is_file():
                         recs = load_source(pt_p)
                         if recs and all(isinstance(r, PrepackedRecord) for r in recs):
                             write_plan_sidecar(pt_p, recs, names)
@@ -722,33 +766,47 @@ def encode_tables(
                     entry, data_key, scale_bytes, data_bytes = table_wire_spec(k, (R, d), c, names, role="table")
                     scale_staging = tstore.dir / f"{key}.scale.bin.staging"
                     data_staging = tstore.dir / f"{key}.{data_key}.bin.staging"
-                    reset_s = _ensure_staging_file(scale_staging, scale_bytes)
-                    reset_d = _ensure_staging_file(data_staging, data_bytes)
-                    if (reset_s or reset_d) and sdir.is_dir():
-                        for dp in sdir.glob("s*.done"):
-                            dp.unlink(missing_ok=True)
-                        for cp in tstore.dir.glob(f"{key}.s*.claim"):
-                            cp.unlink(missing_ok=True)
-                    if use_workers and R > TABLE_SHARD_ROWS:
-                        n_shards = (R + TABLE_SHARD_ROWS - 1) // TABLE_SHARD_ROWS
+                    sharded = use_workers and R > TABLE_SHARD_ROWS
+                    ranges = _table_shard_ranges(R, TABLE_SHARD_ROWS) if sharded else [(0, R)]
+                    expected_man = {
+                        "name": k,
+                        "key": key,
+                        "shape": [R, d],
+                        "scale_staging": scale_staging.name,
+                        "data_staging": data_staging.name,
+                        "shard_rows": TABLE_SHARD_ROWS,
+                        "n_shards": len(ranges),
+                    }
+                    mp = sdir / "manifest.json"
+                    staging_ok = (
+                        scale_staging.is_file() and scale_staging.stat().st_size == scale_bytes
+                        and data_staging.is_file() and data_staging.stat().st_size == data_bytes
+                    )
+                    man_ok = False
+                    if sharded and staging_ok and mp.is_file():
+                        try:
+                            man_ok = (json.loads(mp.read_text(encoding="utf-8")) == expected_man)
+                        except (OSError, json.JSONDecodeError):
+                            man_ok = False
+                    if not staging_ok or (sharded and not man_ok):
+                        # Invalidate manifest, completion markers, and claims BEFORE recreating staging files so a
+                        # crash during staging creation can never leave stale .done markers paired with zero-filled bytes.
+                        mp.unlink(missing_ok=True)
+                        _cleanup_table_shard_scratch(tstore.dir, key)
+                        scale_staging.unlink(missing_ok=True)
+                        data_staging.unlink(missing_ok=True)
+                        _ensure_staging_file(scale_staging, scale_bytes)
+                        _ensure_staging_file(data_staging, data_bytes)
+                    if sharded:
                         sdir.mkdir(exist_ok=True)
-                        mp = sdir / "manifest.json"
-                        atomic_write_json(mp, {
-                            "name": k,
-                            "key": key,
-                            "shape": [R, d],
-                            "data_key": data_key,
-                            "scale_staging": scale_staging.name,
-                            "data_staging": data_staging.name,
-                            "shard_rows": TABLE_SHARD_ROWS,
-                            "n_shards": n_shards,
-                            "role": "table",
-                        })
+                        if not man_ok:
+                            atomic_write_json(mp, expected_man)
                         sleep_s = 0.2
-                        while not all((sdir / f"s{j:05d}.done").exists() for j in range(n_shards)):
+                        while not all((sdir / f"{_table_shard_tag(r0, r1)}.done").exists() for r0, r1 in ranges):
                             if work_table_shards(arch, st, a, dev, tstore.dir, log, who="lead", only_key=key):
                                 sleep_s = 0.2
                                 continue
+                            _check_blocking_table_claims(tstore.dir, sdir, key, ranges)
                             time.sleep(sleep_s)
                             sleep_s = min(1.0, sleep_s * 1.5)
                         mp.unlink(missing_ok=True)
@@ -1078,10 +1136,15 @@ def assemble_and_write(
                 if ends_too and a.table != "exact":
                     for k, tp in zip(tables, tparts):
                         names_done.add(k)
-                        w.put(load_source(tp)[0])
+                        trec = load_source(tp)[0]
+                        w.put(trec)
                         if tp in deletable:
                             w._f.flush()
-                            _unlink_source_with_sidecars(tp)
+                            owned_bins = (
+                                [Path(v.path) for v in trec.parts.values() if isinstance(v, FilePart)]
+                                if isinstance(trec, PrepackedRecord) else ()
+                            )
+                            _unlink_source_with_sidecars(tp, extra_paths=owned_bins)
                 for r in exact_records(names_done):
                     w.put(r)
                 w.finish()
