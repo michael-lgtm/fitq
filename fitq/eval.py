@@ -90,6 +90,9 @@ from fitq.eval_weights import (
     _unrotate_weight_batch,
     _weight_in_rotated,
     _with_module_overrides,
+    compute_eval_pin_budget,
+    estimate_max_layer_vram_bytes,
+    has_cpu_a8_lo,
 )
 from fitq.plan import PlanError, resolve_model_dir
 from fitq.text.ingest import (
@@ -789,11 +792,8 @@ def _run_eval_passes(
         item_sz = int(torch.empty((), dtype=getattr(arch, "dtype", dt)).element_size())
         if dev.type == "cuda":
             free_v = _free_vram_bytes(dev)
-            pin_budget = (
-                max(0, min(int(free_v * 0.40), free_v - (24 << 30)))
-                if free_v >= (40 << 30)
-                else int(free_v * 0.15)
-            )
+            max_layer_vram = estimate_max_layer_vram_bytes(hx, item_sz, activation=activation, dt=dt)
+            pin_budget = compute_eval_pin_budget(free_v, max_layer_vram, dev=dev)
 
         for ps in states:
             n_p, s_p = int(ps["ids"].shape[0]), int(ps["ids"].shape[1])
@@ -848,6 +848,7 @@ def _run_eval_passes(
             if emb_dst == dev:
                 pin_used += 2 * int(ps["orig_h"].numel()) * int(ps["orig_h"].element_size())
 
+        orig_embed_w = None
         is_tied = bool(getattr(arch, "tied", False))
         if not is_tied:
             q_embed_w = None
@@ -895,9 +896,15 @@ def _run_eval_passes(
                 noise_idx_p = _select_teacher_noise_indices(int(ids_p.shape[0]), tn_groups, max_rows=teacher_noise_rows)
             ps["noise_idx"] = noise_idx_p
             if noise_idx_p:
-                ps["noise_h"] = ps["orig_h"].index_select(
-                    0, torch.tensor(noise_idx_p, dtype=torch.long, device=ps["orig_h"].device),
-                ).clone()
+                oh = ps["orig_h"]
+                noise_bytes = len(noise_idx_p) * int(oh[0].numel()) * int(oh.element_size())
+                if oh.device == dev and (pin_used + noise_bytes <= pin_budget):
+                    ps["noise_h"] = oh.index_select(0, torch.tensor(noise_idx_p, dtype=torch.long, device=dev))
+                    pin_used += noise_bytes
+                elif oh.device.type == "cuda":
+                    ps["noise_h"] = torch.stack([oh[i].to("cpu") for i in noise_idx_p], dim=0)
+                else:
+                    ps["noise_h"] = oh.index_select(0, torch.tensor(noise_idx_p, dtype=torch.long))
                 ps["noise_ids"] = ids_p[noise_idx_p].contiguous()
                 ps["noise_row_lens"] = [row_lens_p[i] for i in noise_idx_p]
 
@@ -980,7 +987,7 @@ def _run_eval_passes(
                 del ex_mod_l
                 n_swapped, n_a8 = _apply_hx_layer(
                     arch, layer, phys_l, hx, lin_names,
-                    activation=activation, sim_tp=sim_tp, skipped_tables=skipped_tables,
+                    activation=activation, sim_tp=sim_tp, skipped_tables=skipped_tables, num_shards=num_shards,
                 )
                 if phys_l not in seen_phys:
                     tensors_applied += n_swapped
@@ -988,8 +995,9 @@ def _run_eval_passes(
                     seen_phys.add(phys_l)
                 _run_quant_all(layer, phys_l, step_idx)
                 # Size quant_cache AFTER _apply_hx_layer so A8 split buffers (_fitq_*_lo) are accurately accounted for.
-                qbytes = _module_bytes(layer) if (keep_after and max_cache_bytes > 0 and not has_offload) else 0
-                if keep_after and not has_offload and max_cache_bytes > 0 and (cached_bytes + qbytes <= max_cache_bytes):
+                can_cache = keep_after and max_cache_bytes > 0 and not has_offload and not has_cpu_a8_lo(arch, layer)
+                qbytes = _module_bytes(layer) if can_cache else 0
+                if can_cache and (cached_bytes + qbytes <= max_cache_bytes):
                     layer.to("cpu")
                     quant_cache[phys_l] = layer
                     cached_bytes += qbytes
@@ -1052,9 +1060,13 @@ def _run_eval_passes(
                     tn_mask = ps["score_mask"][noise_idx_p]
                     tn_mask_np = tn_mask.cpu().numpy().astype(np.bool_)
                     if bool(tn_mask_np.any()):
-                        orig_idx_t = torch.tensor(noise_idx_p, dtype=torch.long, device=ps["orig_h"].device)
+                        if ps["noise_h"].device.type == "cpu" and ps["orig_h"].device.type == "cuda":
+                            orig_sel = torch.stack([ps["orig_h"][i].to("cpu") for i in noise_idx_p], dim=0)
+                        else:
+                            orig_idx_t = torch.tensor(noise_idx_p, dtype=torch.long, device=ps["orig_h"].device)
+                            orig_sel = ps["orig_h"].index_select(0, orig_idx_t)
                         tn_scored = _score_logit_pair(
-                            arch, ps["noise_h"], ps["orig_h"].index_select(0, orig_idx_t), ps["ids"][noise_idx_p],
+                            arch, ps["noise_h"], orig_sel, ps["ids"][noise_idx_p],
                             tn_mask, tn_mask_np, orig_head, orig_head,
                             eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["noise_row_lens"],
                             err_label="teacher noise-floor evaluation",
