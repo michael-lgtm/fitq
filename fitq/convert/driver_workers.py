@@ -910,8 +910,10 @@ class WorkerCoordinator:
         self.log(f"swap-verify: {name} {'re-rounded' if did else 'NOTHING re-rounded (no part left missing)'}")
 
     def run_worker_loop(self, state_p: Path) -> None:
+        from fitq.convert.assembly import work_table_shards
         from fitq.convert.ends import work_head_chunks
 
+        tparts_dir = self.work / "layers" / "TABLE.parts"
         idle0, beat_t, idle_sleep = None, time.time(), 0.1
         while True:
             if self.cap_coord.capture_work(self.clock, self.get_layer, self.clear_layer):
@@ -931,6 +933,17 @@ class WorkerCoordinator:
                     idle0 = None
                     idle_sleep = 0.1
                     continue
+            if not self.a.record_to and self.a.table != "exact" and tparts_dir.is_dir():
+                if any(tparts_dir.glob("*.shards/manifest.json")):
+                    self.clear_layer()
+                    with self.clock.phase("rounding"):
+                        if work_table_shards(
+                            self.arch, self.st, self.a, self.dev, tparts_dir, self.log,
+                            who="worker", on_active=self.worker_active,
+                        ):
+                            idle0 = None
+                            idle_sleep = 0.1
+                            continue
             pend = sorted({p.name.split(".")[0] for g in ("*.calls.pt", "*.dense.pt") for p in self.capd.glob(g)}
                           if self.capd.exists() and not self.a.record_to else ())
             pend = [n for n in pend if (n == "MTP" or int(n[1:]) in self.todo)
@@ -948,17 +961,21 @@ class WorkerCoordinator:
                 and not (self.work / "layers" / f"{mp.parent.name.split('.')[0]}.pt").exists()
                 for mp in self.capd.glob("L[0-9]*.dshards/manifest_*.json")
             ) if self.capd.exists() and not self.a.record_to else False
+            tshards_left = (
+                any(tparts_dir.glob("*.shards/manifest.json"))
+                if not self.a.record_to and tparts_dir.is_dir() else False
+            )
             cur_state = json.loads(state_p.read_text())
             cur_phase = cur_state.get("phase")
             if cur_phase is not None:
-                can_exit = (cur_phase in WORKER_EXIT_PHASES) and not pend and not dshards_left
+                can_exit = (cur_phase in WORKER_EXIT_PHASES) and not pend and not dshards_left and not tshards_left
             else:
                 mtp_left = (self.ends_too and self.arch.has_mtp and self.mtp_choice is not None
                             and not self.a.record_to and not (self.work / "layers" / "MTP.pt").exists())
                 head_left = (self.ends_too and self.head_choice not in ("int8row", "exact")
                              and not self.a.record_to and not (self.work / "layers" / "HEAD.done").exists())
                 can_exit = (cur_state["next"] > self.last_app and not pend and not dshards_left
-                            and not mtp_left and not head_left)
+                            and not tshards_left and not mtp_left and not head_left)
             if can_exit:
                 self.clear_layer()
                 self.log(f"worker: no work left (phase={cur_phase})")

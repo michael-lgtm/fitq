@@ -103,6 +103,16 @@ from fitq.format.tables import (
 )
 
 
+_STREAM_CHUNK_BYTES = 64 << 20
+
+
+@dataclass
+class FilePart:
+    """Disk-backed byte payload for a ``PrepackedRecord`` part (streamed in bounded chunks, zero full-part RAM copy)."""
+    path: str
+    nbytes: int
+
+
 @dataclass
 class PrepackedRecord:
     """A container record already validated, bit-packed into little-endian wire bytes, and SHA-256 hashed (T1.3a).
@@ -211,6 +221,8 @@ def _part_view(buf) -> memoryview:
 
 
 def _part_nbytes(buf) -> int:
+    if isinstance(buf, FilePart):
+        return int(buf.nbytes)
     if isinstance(buf, (bytes, bytearray)):
         return len(buf)
     if isinstance(buf, memoryview):
@@ -223,6 +235,16 @@ def _part_nbytes(buf) -> int:
 
 
 def _part_u8(buf) -> np.ndarray:
+    if isinstance(buf, FilePart):
+        fp = Path(buf.path)
+        if not fp.is_file():
+            raise HxFormatError(f"FilePart path does not exist: {fp}")
+        st_sz = fp.stat().st_size
+        if st_sz != buf.nbytes:
+            raise HxFormatError(f"FilePart {fp} has {st_sz} bytes, expected {buf.nbytes}")
+        if buf.nbytes == 0:
+            return np.empty(0, dtype=np.uint8)
+        return np.memmap(fp, dtype=np.uint8, mode="r")
     if isinstance(buf, np.ndarray):
         return np.ascontiguousarray(buf).view(np.uint8).reshape(-1)
     if isinstance(buf, (bytes, bytearray, memoryview)):
@@ -231,6 +253,33 @@ def _part_u8(buf) -> np.ndarray:
         t = buf.detach().cpu().contiguous()
         return t.view(torch.uint8).reshape(-1).numpy()
     raise HxFormatError(f"unsupported prepacked part buffer type: {type(buf).__name__}")
+
+
+def _stream_part(buf, write_fn, hasher=None) -> None:
+    """Stream ``buf`` into ``write_fn(memoryview)`` (updating optional ``hasher``) without materializing ``FilePart`` in RAM."""
+    if isinstance(buf, FilePart):
+        fp = Path(buf.path)
+        total = 0
+        try:
+            with open(fp, "rb") as fh:
+                while True:
+                    chunk = fh.read(_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    mv = memoryview(chunk)
+                    if hasher is not None:
+                        hasher.update(mv)
+                    write_fn(mv)
+                    total += len(chunk)
+        except OSError as e:
+            raise HxFormatError(f"FilePart {fp}: read failed: {e}") from None
+        if total != buf.nbytes:
+            raise HxFormatError(f"FilePart {fp}: read {total} bytes, expected {buf.nbytes}")
+        return
+    b = _part_view(buf)
+    if hasher is not None:
+        hasher.update(b)
+    write_fn(b)
 
 
 def _check_prepacked_meta(rec: PrepackedRecord, names: Names) -> dict[str, int]:
@@ -247,6 +296,18 @@ def _check_prepacked_meta(rec: PrepackedRecord, names: Names) -> dict[str, int]:
         )
     if not isinstance(rec.sha256, str) or not _HEX64_RE.match(rec.sha256):
         raise HxFormatError(f"{rec.name}: PrepackedRecord.sha256 must be 64 lowercase hex chars, got {rec.sha256!r}")
+    for p, v in rec.parts.items():
+        if isinstance(v, FilePart):
+            if not isinstance(v.path, str) or not v.path:
+                raise HxFormatError(f"{rec.name}: FilePart {p!r} has invalid path {v.path!r}")
+            if not isinstance(v.nbytes, int) or isinstance(v.nbytes, bool) or v.nbytes < 0:
+                raise HxFormatError(f"{rec.name}: FilePart {p!r} has invalid nbytes {v.nbytes!r}")
+            fp = Path(v.path)
+            if not fp.is_file():
+                raise HxFormatError(f"{rec.name}: FilePart {p!r} path {fp} does not exist")
+            st_sz = fp.stat().st_size
+            if st_sz != v.nbytes:
+                raise HxFormatError(f"{rec.name}: FilePart {p!r} {fp} has {st_sz} bytes, expected {v.nbytes}")
     want_sizes = part_sizes(rec.entry)
     have_sizes = {p: _part_nbytes(v) for p, v in rec.parts.items()}
     if have_sizes != want_sizes:
@@ -620,7 +681,11 @@ class Writer:
 def _parts_sha256(parts: dict) -> str:
     h = hashlib.sha256()
     for p in sorted(parts):
-        h.update(memoryview(parts[p]))
+        v = parts[p]
+        if isinstance(v, FilePart):
+            _stream_part(v, lambda _mv: None, h)
+        else:
+            h.update(memoryview(v))
     return h.hexdigest()
 
 
@@ -728,11 +793,8 @@ class DirectWriter:
                 raise HxFormatError(f"{name}: prepacked record differs from its planned entry / part sizes / sha256")
             h = hashlib.sha256() if self.verify_prepacked else None
             for p in sorted(rec.parts):
-                b = _part_view(rec.parts[p])
-                if h is not None:
-                    h.update(b)
                 self._f.seek(self.base + self.offs[name][p])
-                self._f.write(b)
+                _stream_part(rec.parts[p], self._f.write, h)
             if h is not None and h.hexdigest() != self.hashes[name]:
                 raise HxFormatError(f"{name}: bytes differ from the planned sha256 (non-deterministic record source)")
             self._put.add(name)
@@ -800,11 +862,21 @@ class DirectWriter:
 
 
 # ------------------------------------------------------------------------------------------------ pooled write
+def _resolve_file_parts(recs: list, base_dir: Path) -> list:
+    for rec in recs:
+        if isinstance(rec, PrepackedRecord):
+            for p, v in list(rec.parts.items()):
+                if isinstance(v, FilePart) and not Path(v.path).is_absolute():
+                    rec.parts[p] = FilePart(str(base_dir / v.path), v.nbytes)
+    return recs
+
+
 def load_source(path) -> list:
     """The records of a work-directory file: a layer / MTP file ({'records': [...], ...}) or a table part (one
-    record)."""
+    record). Relative ``FilePart`` paths are resolved against ``Path(path).parent``."""
     d = torch.load(path, weights_only=False)
-    return d["records"] if isinstance(d, dict) else [d]
+    recs = d["records"] if isinstance(d, dict) else [d]
+    return _resolve_file_parts(recs, Path(path).parent)
 
 
 def _try_plan_sidecar(path, names: Names) -> tuple[list, list] | None:
@@ -888,9 +960,12 @@ def _pwrite_all(fd: int, b: memoryview, off: int):
 
 
 def _unlink_source_with_sidecars(path) -> None:
-    """Remove a finished work-directory source file and its metadata sidecars if present."""
+    """Remove a finished work-directory source file, its metadata sidecars, and any FilePart ``.bin`` sidecars."""
     src = Path(path)
-    for p in (src, plan_sidecar_path(src), Path(str(src) + ".meta.json")):
+    targets = [src, plan_sidecar_path(src), Path(str(src) + ".meta.json")]
+    if src.parent.is_dir():
+        targets.extend(src.parent.glob(f"{src.stem}.*.bin"))
+    for p in targets:
         try:
             p.unlink(missing_ok=True)
         except OSError:
@@ -924,10 +999,13 @@ def _put_source(path, tmp: str, base: int, planned: dict, tm: dict, names: Names
                     raise HxFormatError(f"{name}: prepacked record differs from its planned entry / part sizes / sha256")
                 h = hashlib.sha256() if verify_prepacked else None
                 for p in sorted(rec.parts):
-                    b = _part_view(rec.parts[p])
-                    if h is not None:
-                        h.update(b)
-                    _pwrite_all(fd, b, base + offs[p])
+                    pos = [base + offs[p]]
+
+                    def _write_at(mv, _pos=pos):
+                        _pwrite_all(fd, mv, _pos[0])
+                        _pos[0] += len(mv)
+
+                    _stream_part(rec.parts[p], _write_at, h)
                 if h is not None and h.hexdigest() != sha:
                     raise HxFormatError(f"{name}: bytes differ from the planned sha256 (non-deterministic record source)")
                 tm["prepacked"] = tm.get("prepacked", 0) + 1

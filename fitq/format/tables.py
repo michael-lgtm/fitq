@@ -240,6 +240,104 @@ def encode_table_streamed(
     return TableRowsTensor(name, kind, (R, d), scales, data, code=code_desc, role=role)
 
 
+def table_wire_spec(
+    name: str,
+    shape: tuple[int, int],
+    choice,
+    names,
+    *,
+    role: str = "table",
+) -> tuple[dict, str, int, int]:
+    """Return ``(header_entry, data_part_key, scale_total_bytes, data_total_bytes)`` for a 2-D table."""
+    from fitq.format.codes import CodeChoice
+    from fitq.format.header import _code_fields
+
+    R, d = int(shape[0]), int(shape[1])
+    if R <= 0 or d <= 0:
+        raise ValueError(f"{name}: table shape ({R}, {d}) must be positive")
+    if isinstance(choice, CodeChoice):
+        bad = rows_refusal(d, choice)
+        if bad:
+            raise ValueError(f"{name}: {bad}")
+        kind = packed_row_kind(choice.bits_per_weight)
+        cc, ce = _code_fields(name, choice.describe())
+        entry = dict(kind=kind, shape=[R, d], layer=names.layer_of(name), role=role, **ce)
+        return entry, "streams", R * 2, R * 4 * row_words(d, cc.V, cc.kS)
+    if choice == "int8row":
+        entry = dict(kind="int8row", shape=[R, d], layer=names.layer_of(name), role=role)
+        return entry, "u8", R * 2, R * d
+    if choice == "int6row":
+        pieces(d)
+        entry = dict(kind="int6row", shape=[R, d], layer=names.layer_of(name), role=role)
+        return entry, "u6", R * 2, R * (d // 16) * 12
+    raise ValueError(f"{name}: unsupported table encoding choice {choice!r}")
+
+
+def encode_table_range_to_pwrite(
+    name: str,
+    shape: tuple[int, int],
+    r0: int,
+    r1: int,
+    read_rows,
+    choice,
+    scale_path,
+    data_path,
+    names,
+    *,
+    role: str = "table",
+    device="cuda",
+    chunk_rows: int | None = None,
+) -> tuple[int, int]:
+    """Encode row range ``[r0, r1)`` of a 2-D table directly into disjoint ``os.pwrite`` byte ranges of
+    pre-sized ``scale_path`` and ``data_path`` files (constant host RAM, bit-exact with ``_encode_table``)."""
+    import os
+    import torch
+    from fitq.format.codes import CodeChoice
+    from fitq.format.writer import _encode_table, _pwrite_all
+
+    R, d = int(shape[0]), int(shape[1])
+    r0, r1 = int(r0), int(r1)
+    if r0 < 0 or r1 < r0 or r1 > R:
+        raise ValueError(f"{name}: invalid row range [{r0}, {r1}) for R={R}")
+    _entry, data_key, _scale_total, data_total = table_wire_spec(name, (R, d), choice, names, role=role)
+    row_data_bytes = data_total // R
+    if chunk_rows is None:
+        raw_rows = max(128, min(65536, (32 << 20) // max(1, d * 4)))
+        chunk_rows = max(128, (raw_rows // 128) * 128)
+
+    scale_fd = os.open(os.fspath(scale_path), os.O_RDWR)
+    data_fd = -1
+    try:
+        data_fd = os.open(os.fspath(data_path), os.O_RDWR)
+        with torch.no_grad():
+            for s0 in range(r0, r1, chunk_rows):
+                s1 = min(r1, s0 + chunk_rows)
+                chunk = read_rows(s0, s1)
+                if isinstance(choice, CodeChoice):
+                    sub, _ = packed_rows(name, chunk, role=role, device=device, choice=choice, need_recon=False)
+                else:
+                    sub, _ = (int8_rows if choice == "int8row" else int6_rows)(name, chunk.to(device), role=role)
+                _n, _e, sub_parts = _encode_table(sub, names)
+                scale_mv = memoryview(sub_parts["scale"]).cast("B")
+                data_mv = memoryview(sub_parts[data_key]).cast("B")
+                want_s, want_d = (s1 - s0) * 2, (s1 - s0) * row_data_bytes
+                if len(scale_mv) != want_s or len(data_mv) != want_d:
+                    raise ValueError(
+                        f"{name}: rows [{s0}, {s1}) packed to ({len(scale_mv)}, {len(data_mv)}) bytes, "
+                        f"expected ({want_s}, {want_d})"
+                    )
+                _pwrite_all(scale_fd, scale_mv, s0 * 2)
+                _pwrite_all(data_fd, data_mv, s0 * row_data_bytes)
+                del chunk, sub, sub_parts
+        os.fsync(scale_fd)
+        os.fsync(data_fd)
+    finally:
+        if data_fd >= 0:
+            os.close(data_fd)
+        os.close(scale_fd)
+    return (r1 - r0) * 2, (r1 - r0) * row_data_bytes
+
+
 def rows_values(rec: TableRowsTensor) -> torch.Tensor:
     """fp32 [R, d] values of a table record (the readers' arithmetic, SPEC §5.3 / §5.6 / §6.7; on the CPU)."""
     import torch

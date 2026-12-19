@@ -23,12 +23,18 @@ from fitq.format.container import (
     STATS_NAME,
     WEIGHTS_NAME,
     DirectWriter,
+    FilePart,
     Names,
+    PrepackedRecord,
     WritePool,
+    _parts_sha256,
     _unlink_source_with_sidecars,
     copy_source_files,
+    load_source,
+    plan_sidecar_path,
     read as fitq_read,
     source_files_meta,
+    write_plan_sidecar,
     write_stats_sidecar,
 )
 from fitq.format.records import ExactTensor
@@ -38,6 +44,7 @@ PREFLIGHT_LOW_DISK_RATIO = 2.1
 SHM_STREAMS_HEADROOM_BYTES = 8 << 30       # 8 GiB free headroom on /dev/shm
 SHM_STREAMS_RAM_HEADROOM_BYTES = 16 << 30  # 16 GiB host RAM headroom above 2-parity streams
 SHM_STREAMS_PREFIX = "fitq-streams-"
+TABLE_SHARD_ROWS = 2_097_152               # ~268 MB packed t4 rows per multi-GPU table shard
 
 
 class InsufficientDiskError(RuntimeError):
@@ -562,6 +569,114 @@ def table_key(k: str, unique_leaf: bool) -> str:
     return k.split(".")[-2] if unique_leaf else k.replace(".", "_")
 
 
+def _make_table_row_reader(arch, k: str):
+    """Build a bounded row-slice reader ``read_rows(r0, r1) -> Tensor`` for checkpoint table ``k``."""
+    import numpy as np
+
+    if k in arch.ck.blocks:
+        blk_src = arch.ck.blocks[k]
+
+        def _read_rows(r0: int, r1: int, _src=blk_src):
+            return torch.from_numpy(_src.values(None, slice(r0, r1)))
+
+        return _read_rows
+    mm = arch.ck.memmap(k)
+    dt = arch.ck.dtype(k)
+
+    def _read_rows(r0: int, r1: int, _mm=mm, _dt=dt):
+        t = torch.from_numpy(np.array(_mm[r0:r1], copy=True))
+        return t.view(torch.bfloat16) if _dt == "BF16" else t
+
+    return _read_rows
+
+
+def _ensure_staging_file(path: Path, nbytes: int) -> bool:
+    """Ensure ``path`` exists with exact size ``nbytes``; returns True iff newly created or resized."""
+    if path.is_file() and path.stat().st_size == nbytes:
+        return False
+    with open(path, "wb") as f:
+        f.truncate(nbytes)
+    return True
+
+
+def _touch_done(path: Path) -> None:
+    """Atomically create an empty ``.done`` marker file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(b"")
+    os.replace(tmp, path)
+
+
+def _cleanup_table_shard_scratch(tparts_dir: Path, key: str) -> None:
+    shutil.rmtree(tparts_dir / f"{key}.shards", ignore_errors=True)
+    for cp in tparts_dir.glob(f"{key}.s*.claim"):
+        cp.unlink(missing_ok=True)
+
+
+def work_table_shards(
+    arch,
+    st,
+    a,
+    dev: str,
+    tparts_dir: Path,
+    log,
+    *,
+    who: str = "worker",
+    only_key: str | None = None,
+    on_active=None,
+) -> bool:
+    """Claim and encode open row shards posted under ``TABLE.parts/<key>.shards/manifest.json``."""
+    from fitq.convert.runtime.workers import claim_file, is_claimable
+    from fitq.format.tables import encode_table_range_to_pwrite
+
+    if not tparts_dir.is_dir():
+        return False
+    names = Names.of(st.record_names())
+    c = a.table_choice
+    did = False
+    for mp in sorted(tparts_dir.glob("*.shards/manifest.json")):
+        try:
+            man = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        key = str(man.get("key") or "")
+        if not key or (only_key is not None and key != only_key) or (tparts_dir / f"{key}.pt").exists():
+            continue
+        sdir = mp.parent
+        n_shards = int(man["n_shards"])
+        R, d = int(man["shape"][0]), int(man["shape"][1])
+        shard_rows = int(man["shard_rows"])
+        k = str(man["name"])
+        role = str(man.get("role") or "table")
+        scale_staging = tparts_dir / str(man["scale_staging"])
+        data_staging = tparts_dir / str(man["data_staging"])
+        open_shards = [
+            j for j in range(n_shards)
+            if is_claimable(tparts_dir / f"{key}.s{j:05d}.claim", sdir / f"s{j:05d}.done")
+        ]
+        if not open_shards:
+            continue
+        read_rows = _make_table_row_reader(arch, k)
+        for j in open_shards:
+            if not mp.is_file() or (tparts_dir / f"{key}.pt").exists():
+                break
+            done_p = sdir / f"s{j:05d}.done"
+            claim_p = tparts_dir / f"{key}.s{j:05d}.claim"
+            if done_p.exists() or not claim_file(claim_p) or done_p.exists():
+                continue
+            r0 = j * shard_rows
+            r1 = min(R, r0 + shard_rows)
+            t0 = time.time()
+            encode_table_range_to_pwrite(
+                k, (R, d), r0, r1, read_rows, c, scale_staging, data_staging, names, role=role, device=dev
+            )
+            _touch_done(done_p)
+            log(f"{who}: table {key} shard {j + 1}/{n_shards} [{r0}:{r1}] ({time.time() - t0:.1f}s)")
+            if on_active is not None:
+                on_active()
+            did = True
+    return did
+
+
 def encode_tables(
     arch,
     st,
@@ -575,29 +690,96 @@ def encode_tables(
     """Encode host-side n-gram lookup tables (e.g. PLE / Engram) into TABLE.parts/. Returns unique_leaf."""
     unique_leaf = len({k.split(".")[-2] for k in tables}) == len(tables)
     if a.table != "exact" and tables:
-        import numpy as np
-        from fitq.format.tables import encode_table_streamed, int6_rows, int8_rows, packed_rows
+        from fitq.convert.runtime.atomic import atomic_write_json
+        from fitq.format.tables import (
+            encode_table_range_to_pwrite,
+            int6_rows,
+            int8_rows,
+            packed_rows,
+            table_wire_spec,
+        )
+
+        names = Names.of(st.record_names())
         tstore = chunk_store_cls("TABLE")
+        use_workers = bool(getattr(a, "expert_workers", False))
         with clock.phase("rounding"):
             for k in tables:
                 key = table_key(k, unique_leaf)
-                if (tstore.dir / f"{key}.pt").exists():
+                pt_p = tstore.dir / f"{key}.pt"
+                sdir = tstore.dir / f"{key}.shards"
+                if pt_p.exists():
+                    if not plan_sidecar_path(pt_p).is_file():
+                        recs = load_source(pt_p)
+                        if recs and all(isinstance(r, PrepackedRecord) for r in recs):
+                            write_plan_sidecar(pt_p, recs, names)
+                    _cleanup_table_shard_scratch(tstore.dir, key)
                     continue
                 tstore.before()
                 c = a.table_choice
                 sh = arch.ck.shape(k)
                 if len(sh) == 2:
-                    if k in arch.ck.blocks:
-                        blk_src = arch.ck.blocks[k]
-                        def _read_rows(r0: int, r1: int, _src=blk_src):
-                            return torch.from_numpy(_src.values(None, slice(r0, r1)))
+                    R, d = int(sh[0]), int(sh[1])
+                    entry, data_key, scale_bytes, data_bytes = table_wire_spec(k, (R, d), c, names, role="table")
+                    scale_staging = tstore.dir / f"{key}.scale.bin.staging"
+                    data_staging = tstore.dir / f"{key}.{data_key}.bin.staging"
+                    reset_s = _ensure_staging_file(scale_staging, scale_bytes)
+                    reset_d = _ensure_staging_file(data_staging, data_bytes)
+                    if (reset_s or reset_d) and sdir.is_dir():
+                        for dp in sdir.glob("s*.done"):
+                            dp.unlink(missing_ok=True)
+                        for cp in tstore.dir.glob(f"{key}.s*.claim"):
+                            cp.unlink(missing_ok=True)
+                    if use_workers and R > TABLE_SHARD_ROWS:
+                        n_shards = (R + TABLE_SHARD_ROWS - 1) // TABLE_SHARD_ROWS
+                        sdir.mkdir(exist_ok=True)
+                        mp = sdir / "manifest.json"
+                        atomic_write_json(mp, {
+                            "name": k,
+                            "key": key,
+                            "shape": [R, d],
+                            "data_key": data_key,
+                            "scale_staging": scale_staging.name,
+                            "data_staging": data_staging.name,
+                            "shard_rows": TABLE_SHARD_ROWS,
+                            "n_shards": n_shards,
+                            "role": "table",
+                        })
+                        sleep_s = 0.2
+                        while not all((sdir / f"s{j:05d}.done").exists() for j in range(n_shards)):
+                            if work_table_shards(arch, st, a, dev, tstore.dir, log, who="lead", only_key=key):
+                                sleep_s = 0.2
+                                continue
+                            time.sleep(sleep_s)
+                            sleep_s = min(1.0, sleep_s * 1.5)
+                        mp.unlink(missing_ok=True)
                     else:
-                        mm = arch.ck.memmap(k)
-                        dt = arch.ck.dtype(k)
-                        def _read_rows(r0: int, r1: int, _mm=mm, _dt=dt):
-                            t = torch.from_numpy(np.array(_mm[r0:r1], copy=True))
-                            return t.view(torch.bfloat16) if _dt == "BF16" else t
-                    trec = encode_table_streamed(k, (int(sh[0]), int(sh[1])), _read_rows, c, role="table", device=dev)
+                        read_rows = _make_table_row_reader(arch, k)
+                        encode_table_range_to_pwrite(
+                            k, (R, d), 0, R, read_rows, c, scale_staging, data_staging, names, role="table", device=dev
+                        )
+                    sha = _parts_sha256({
+                        "scale": FilePart(str(scale_staging), scale_bytes),
+                        data_key: FilePart(str(data_staging), data_bytes),
+                    })
+                    scale_final = tstore.dir / f"{key}.scale.bin"
+                    data_final = tstore.dir / f"{key}.{data_key}.bin"
+                    os.replace(scale_staging, scale_final)
+                    os.replace(data_staging, data_final)
+                    trec = PrepackedRecord(
+                        name=k,
+                        entry=entry,
+                        parts={
+                            "scale": FilePart(scale_final.name, scale_bytes),
+                            data_key: FilePart(data_final.name, data_bytes),
+                        },
+                        sha256=sha,
+                        record_name=k,
+                        names_meta=names.meta(),
+                    )
+                    tstore.save(key, trec)
+                    write_plan_sidecar(pt_p, load_source(pt_p), names)
+                    _cleanup_table_shard_scratch(tstore.dir, key)
+                    del trec
                 else:
                     E = arch.ck.get(k).to(dev)
                     if isinstance(c, CodeChoice):   # packedrow
@@ -605,8 +787,8 @@ def encode_tables(
                     else:
                         trec, _ = (int8_rows if c == "int8row" else int6_rows)(k, E, role="table")
                     del E
-                tstore.save(key, trec)
-                del trec
+                    tstore.save(key, trec)
+                    del trec
         log(f"n-gram table: {len(tables)} shards as {a.table}")
     return unique_leaf
 
@@ -808,8 +990,7 @@ def assemble_and_write(
             if ends_too and a.table != "exact":
                 for k in tables:
                     names_done.add(k)
-                    yield torch.load(work / "layers" / "TABLE.parts" / f"{table_key(k, tbl_unique_leaf)}.pt",
-                                     weights_only=False)
+                    yield load_source(work / "layers" / "TABLE.parts" / f"{table_key(k, tbl_unique_leaf)}.pt")[0]
             yield from exact_records(names_done)
 
         def main_records(file_names_fn):
@@ -897,7 +1078,7 @@ def assemble_and_write(
                 if ends_too and a.table != "exact":
                     for k, tp in zip(tables, tparts):
                         names_done.add(k)
-                        w.put(torch.load(tp, weights_only=False))
+                        w.put(load_source(tp)[0])
                         if tp in deletable:
                             w._f.flush()
                             _unlink_source_with_sidecars(tp)

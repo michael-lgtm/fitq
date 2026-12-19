@@ -143,7 +143,12 @@ def parse_gpus(spec: str | None) -> list[str]:
     return _orch_parse_gpus(spec, error_cls=QuantizeError)
 
 
-_CONVERT_SIGNATURE_STRIP_FLAGS = frozenset({"--low-disk", "--keep-work", "--defer-work-cleanup"})
+_CONVERT_SIGNATURE_STRIP_FLAGS = frozenset({
+    "--low-disk",
+    "--keep-work",
+    "--defer-work-cleanup",
+    "--allow-converter-upgrade",
+})
 
 
 def _strip_argv_flags(
@@ -1020,6 +1025,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         conv_argv += ["--embedding", opts["embedding"]]
     if getattr(a, "low_disk", False):
         conv_argv.append("--low-disk")
+    if getattr(a, "allow_converter_upgrade", False):
+        conv_argv.append("--allow-converter-upgrade")
     if offload_argv:
         conv_argv += offload_argv
     if is_moe and not is_looped:
@@ -1244,6 +1251,8 @@ def parser() -> argparse.ArgumentParser:
     g_adv.add_argument("--max-host-ram", default=None, metavar="SIZE",
                        help="Optional host RAM ceiling for this run (e.g. 64G, 48GiB), capping sensitivity stream RAM budget on shared servers")
     g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
+    g_adv.add_argument("--allow-converter-upgrade", action="store_true",
+                       help="Allow resuming an existing --work directory after a converter code update when only package hashes differ")
     g_adv.add_argument("--device", default="cuda", help="Target device when --gpus is omitted (default: cuda)")
     g_adv.add_argument("--threads", type=int, default=6, help="CPU worker threads (default: 6)")
     g_adv.add_argument("--trust-remote-code", action="store_true",

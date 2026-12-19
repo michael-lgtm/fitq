@@ -251,6 +251,7 @@ from fitq.format.header import (
 )
 
 from fitq.format.writer import (
+    FilePart,
     PrepackedRecord,
     PackedRecord,
     _encode_table,
