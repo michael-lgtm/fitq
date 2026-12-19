@@ -539,31 +539,50 @@ def main(argv=None):
     if (a.write_procs is not None and a.write_procs < 1) or a.write_threads < 1:
         raise SystemExit(f"--write-procs {a.write_procs} --write-threads {a.write_threads}: each at least 1")
     swapped = None
+    upgraded = None
     resumed = False
     if state_p.exists():
         resumed = True
         old = json.loads(state_p.read_text())
         if old["sig"] != sig:
-            from fitq.convert.runtime import swap
             new_in, old_in = json.loads(json.dumps(sig_inputs, default=str)), old.get("inputs", {})
-            srec = swap.load_record() if (a.swap_proof or a.swap_verify is not None) else None
-            acc = swap.accept(old_in, new_in, srec) if srec is not None else None
-            if acc is None or not acc["ok"]:
-                diff = {k: "differs" for k in sig_inputs if json.dumps(old_in.get(k), sort_keys=True, default=str)
-                        != json.dumps(sig_inputs[k], sort_keys=True, default=str)}
-                raise SystemExit(f"--work {work} was written by another configuration / converter version: {diff}"
-                                 + (f"; search swap refused: {acc['why']}" if acc is not None else ""))
-            psha = None
-            if a.swap_verify is None:   # a real resume: the switch-over proof on this run's own data
-                pb = Path(a.swap_proof).read_bytes()
-                why = swap.check_proof(json.loads(pb), old["sig"], new_in, srec, acc["used"])
-                if why:
-                    raise SystemExit(f"--swap-proof {a.swap_proof}: {why}")
-                psha = hashlib.sha256(pb).hexdigest()
-            swapped = dict(entries=acc["used"], files=acc["files"], proof_sha256=psha, converter=converter_version())
-            sig = old["sig"]   # the run keeps its signature; the switch is recorded (state, file meta)
-            log(f"search swap accepted ({', '.join(acc['used'])}): {len(acc['files'])} files differ from the run's "
-                f"tree, all named in {swap.RECORD.name}" + ("" if psha is None else f"; proof {psha[:12]}"))
+            if not isinstance(old_in, dict):
+                old_in = {}
+            diff_keys = {
+                k for k in (set(old_in) | set(new_in))
+                if json.dumps(old_in.get(k), sort_keys=True, default=str)
+                != json.dumps(new_in.get(k), sort_keys=True, default=str)
+            }
+            if (getattr(a, "allow_converter_upgrade", False)
+                    and not (a.swap_proof or a.swap_verify is not None)
+                    and diff_keys == {"package"}):
+                upgraded = {
+                    "from": old_in.get("package"),
+                    "to": new_in.get("package"),
+                    "converter": converter_version(),
+                }
+                sig = old["sig"]
+                log("converter upgrade accepted (--allow-converter-upgrade): only package hashes differ; "
+                    "resuming with original run signature")
+            else:
+                from fitq.convert.runtime import swap
+                srec = swap.load_record() if (a.swap_proof or a.swap_verify is not None) else None
+                acc = swap.accept(old_in, new_in, srec) if srec is not None else None
+                if acc is None or not acc["ok"]:
+                    diff = {k: "differs" for k in sorted(diff_keys)}
+                    raise SystemExit(f"--work {work} was written by another configuration / converter version: {diff}"
+                                     + (f"; search swap refused: {acc['why']}" if acc is not None else ""))
+                psha = None
+                if a.swap_verify is None:   # a real resume: the switch-over proof on this run's own data
+                    pb = Path(a.swap_proof).read_bytes()
+                    why = swap.check_proof(json.loads(pb), old["sig"], new_in, srec, acc["used"])
+                    if why:
+                        raise SystemExit(f"--swap-proof {a.swap_proof}: {why}")
+                    psha = hashlib.sha256(pb).hexdigest()
+                swapped = dict(entries=acc["used"], files=acc["files"], proof_sha256=psha, converter=converter_version())
+                sig = old["sig"]   # the run keeps its signature; the switch is recorded (state, file meta)
+                log(f"search swap accepted ({', '.join(acc['used'])}): {len(acc['files'])} files differ from the run's "
+                    f"tree, all named in {swap.RECORD.name}" + ("" if psha is None else f"; proof {psha[:12]}"))
         old_had_phase = "phase" in old
         state.update(old)
         if not old_had_phase:
@@ -571,12 +590,21 @@ def main(argv=None):
         state.setdefault("layers", {})
         state.setdefault("head_done", False)
         log(f"resuming at layer {state['next']} (phase {state['phase']})")
-    if swapped is None:
+    if swapped is None and upgraded is None:
         state["inputs"] = json.loads(json.dumps(sig_inputs, default=str))
-    elif a.swap_verify is None:   # inputs stay the run's original ones; the switch once per tree in the record
+    elif swapped is not None and a.swap_verify is None:   # inputs stay the run's original ones; the switch once per tree in the record
         sw = state.setdefault("search_swap", [])
         if not any(s["files"] == swapped["files"] for s in sw):
             sw.append(dict(swapped, at_layer=state["next"], time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+    elif upgraded is not None and role not in (RunRole.WORKER, RunRole.SWAP_VERIFY):
+        ups = state.setdefault("converter_upgrades", [])
+        if not any(u.get("from") == upgraded["from"] and u.get("to") == upgraded["to"] for u in ups):
+            ups.append(dict(
+                upgraded,
+                at_layer=state["next"],
+                phase=state["phase"],
+                time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            ))
     def save_state():
         atomic_write_json(state_p, state)
 

@@ -342,6 +342,9 @@ def parser():
     p.add_argument("--swap-verify", type=int, default=None, metavar="LAYER",
                    help="with --worker on a scratch copy of a paused run: re-round the missing parts of layer LAYER "
                         "with this tree, then exit")
+    p.add_argument("--allow-converter-upgrade", action="store_true",
+                   help="allow resuming an existing --work directory after a converter code update when ONLY "
+                        "package hashes differ in state.json (any config, recipe, model, or text mismatch is still refused)")
     p.add_argument("--stop-before-write", action="store_true",
                    help="exit 4 once all layers are quantized and saved, before assembling model.fitq (rerun the same "
                         "command with --device cpu to assemble without a GPU)")
