@@ -152,7 +152,7 @@ def estimate_max_layer_vram_bytes(hx, item_sz: int, *, activation: str, dt: torc
     if use_a8_split:
         for ex_map in (getattr(hx, "_experts", None) or {}).values():
             for kind_k in ("gate_up", "down"):
-                bank = [ex[kind_k] for ex in ex_map if kind_k in ex and ex[kind_k] not in skipped]
+                bank = [ex[kind_k] for ex in ex_map.values() if kind_k in ex and ex[kind_k] not in skipped]
                 if any(
                     isinstance(tensors.get(tn), dict)
                     and tensors[tn].get("kind") in MATRIX_KINDS

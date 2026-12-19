@@ -26,7 +26,7 @@ from fitq.eval_weights import (
 )
 from fitq import eval_weights as ew_mod
 from fitq.format.codes import CodeChoice
-from fitq.format.container import DirectWriter, NAMES_01, PackedTensor
+from fitq.format.container import DirectWriter, NAMES_01, PackedTensor, Plain8Tensor, SignVector, write as write_fitq
 from fitq.format.hadamard import RHT
 from fitq.format.header import states_from_symbols
 from fitq.format.reader import HxFile
@@ -66,7 +66,7 @@ def test_estimate_max_layer_vram_and_pin_budget_thresholds(monkeypatch):
     hx_mixed = SimpleNamespace(
         tensors=mixed_tensors,
         skipped=(),
-        _experts={0: [{"gate_up": "e0.gu", "down": "e0.dn"}, {"gate_up": "e1.gu", "down": "e1.dn"}]},
+        _experts={0: {0: {"gate_up": "e0.gu", "down": "e0.dn"}, 1: {"gate_up": "e1.gu", "down": "e1.dn"}}},
     )
     one_mat = 64 * 64 * 2
     # gate_up bank (2 matrices) doubled -> 4*one_mat; down bank (unrotated) -> 2*one_mat; total = 6*one_mat
@@ -382,3 +382,51 @@ def test_same_device_and_optional_pass_oom_releases_orig_hidden():
     )
     assert res[0] is not None and res[1] is None
     assert pass1_orig_ref and pass1_alive_at_layer1 == [False]
+
+
+def test_estimate_max_layer_vram_real_hxfile_routed_experts(tmp_path: Path):
+    """Real HxFile._index() dict-keyed _experts[layer] works without TypeError and applies mixed-bank doubling."""
+    N, K = 32, 32
+    u8 = torch.full((N, K), 128, dtype=torch.uint8)
+    s_row = torch.ones(N, dtype=torch.float16)
+    records = [
+        SignVector(key="L0.in.mlp.experts.0.gate_up", neg=torch.zeros(K, dtype=torch.bool), block=16),
+        Plain8Tensor(
+            name="model.layers.0.mlp.experts.0.gate_up", layer=0, shape=(N, K),
+            u8=u8, s_row=s_row, sign_in="L0.in.mlp.experts.0.gate_up", rot_in=16, out_neg=None, rot_out=1,
+        ),
+        Plain8Tensor(
+            name="model.layers.0.mlp.experts.1.gate_up", layer=0, shape=(N, K),
+            u8=u8, s_row=s_row, sign_in=None, rot_in=1, out_neg=None, rot_out=1,
+        ),
+        Plain8Tensor(
+            name="model.layers.0.mlp.experts.0.down", layer=0, shape=(N, K),
+            u8=u8, s_row=s_row, sign_in=None, rot_in=1, out_neg=None, rot_out=1,
+        ),
+        Plain8Tensor(
+            name="model.layers.0.mlp.experts.1.down", layer=0, shape=(N, K),
+            u8=u8, s_row=s_row, sign_in=None, rot_in=1, out_neg=None, rot_out=1,
+        ),
+    ]
+    fitq_path = tmp_path / "moe_real_index.fitq"
+    meta = {
+        "snapshot": "1.0",
+        "partial": None,
+        "source_files": {},
+        "names": {
+            "layers": "model.layers.",
+            "experts": "mlp.experts",
+            "embedding": "model.embed_tokens.weight",
+            "head": "lm_head.weight",
+        },
+    }
+    write_fitq(str(fitq_path), records, meta)
+
+    one_mat = N * K * 2
+    with HxFile(fitq_path, device="cpu") as hx:
+        assert 0 in hx._experts and isinstance(hx._experts[0], dict)
+        assert set(hx._experts[0].keys()) == {0, 1}
+        # gate_up bank has e0 rotated (rot_in=16) and e1 unrotated -> entire bank doubles (4*one_mat)
+        # down bank has neither rotated -> 2*one_mat; total = 6*one_mat (not 5*one_mat)
+        assert estimate_max_layer_vram_bytes(hx, 2, activation="a8", dt=torch.bfloat16) == 6 * one_mat
+        assert estimate_max_layer_vram_bytes(hx, 2, activation="a16", dt=torch.bfloat16) == 4 * one_mat
