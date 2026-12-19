@@ -147,8 +147,21 @@ def estimate_max_layer_vram_bytes(hx, item_sz: int, *, activation: str, dt: torc
     """Header-only estimate of the largest decoder layer's resident GPU weight bytes (including A8 BF16 hi/lo split)."""
     use_a8_split = (activation == "a8" and dt == torch.bfloat16)
     skipped = getattr(hx, "skipped", ()) or ()
+    tensors = getattr(hx, "tensors", None) or {}
+    split_ex_tnames: set[str] = set()
+    if use_a8_split:
+        for ex_map in (getattr(hx, "_experts", None) or {}).values():
+            for kind_k in ("gate_up", "down"):
+                bank = [ex[kind_k] for ex in ex_map if kind_k in ex and ex[kind_k] not in skipped]
+                if any(
+                    isinstance(tensors.get(tn), dict)
+                    and tensors[tn].get("kind") in MATRIX_KINDS
+                    and int(tensors[tn].get("rot_in", 1)) > 1
+                    for tn in bank
+                ):
+                    split_ex_tnames.update(bank)
     layer_bytes: dict[int, int] = {}
-    for tname, ent in (getattr(hx, "tensors", None) or {}).items():
+    for tname, ent in tensors.items():
         if tname in skipped or not isinstance(ent, dict):
             continue
         li = ent.get("layer", -1)
@@ -163,7 +176,14 @@ def estimate_max_layer_vram_bytes(hx, item_sz: int, *, activation: str, dt: torc
         n_el = 1
         for dim in sh:
             n_el *= int(dim)
-        mult = 2 if (use_a8_split and kind in MATRIX_KINDS and int(ent.get("rot_in", 1)) > 1) else 1
+        mult = (
+            2
+            if (
+                use_a8_split
+                and (tname in split_ex_tnames or (kind in MATRIX_KINDS and int(ent.get("rot_in", 1)) > 1))
+            )
+            else 1
+        )
         layer_bytes[li] = layer_bytes.get(li, 0) + n_el * int(item_sz) * mult
     return max(layer_bytes.values(), default=0)
 
@@ -202,10 +222,13 @@ def _allocate_expert_lo_pair(
     use_a8: bool,
     layer_idx: int,
     num_shards: int = 1,
+    need_gu: bool = True,
+    need_dn: bool = True,
+    start_host_ram: int | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Allocate BF16 A8 ``lo`` residual banks on GPU when VRAM headroom fits, else host-RAM-gated CPU fallback."""
-    want_gu = bool(use_a8 and p_gu.dtype == torch.bfloat16)
-    want_dn = bool(use_a8 and p_dn.dtype == torch.bfloat16)
+    want_gu = bool(use_a8 and need_gu and p_gu.dtype == torch.bfloat16)
+    want_dn = bool(use_a8 and need_dn and p_dn.dtype == torch.bfloat16)
     if not want_gu and not want_dn:
         return None, None
     cuda_devs = [p.device for p, w in ((p_gu, want_gu), (p_dn, want_dn)) if w and p.device.type == "cuda"]
@@ -224,7 +247,8 @@ def _allocate_expert_lo_pair(
     if free_v < lo_bytes + headroom:
         torch.cuda.empty_cache()
         free_v = free_vram_bytes(dev)
-    if free_v >= lo_bytes + headroom:
+
+    def _try_gpu_alloc() -> tuple[torch.Tensor | None, torch.Tensor | None] | None:
         gu_lo = dn_lo = None
         try:
             gu_lo = torch.zeros_like(p_gu.data) if want_gu else None
@@ -233,18 +257,51 @@ def _allocate_expert_lo_pair(
         except torch.cuda.OutOfMemoryError:
             gu_lo = dn_lo = None
             torch.cuda.empty_cache()
-    avail_ram = available_host_ram_bytes()
-    need_ram = max(1, int(num_shards)) * lo_bytes + _A8_EXPERT_LO_HOST_RESERVE_BYTES
-    if avail_ram is not None and avail_ram < need_ram:
-        raise EvalError(
-            f"Layer {layer_idx}: insufficient GPU VRAM ({free_v / (1 << 30):.2f} GiB free for "
-            f"{lo_bytes / (1 << 30):.2f} GiB A8 expert residual buffers) and insufficient host RAM "
-            f"({avail_ram / (1 << 30):.2f} GiB available vs {need_ram / (1 << 30):.2f} GiB needed across "
-            f"{max(1, int(num_shards))} shard(s)) for CPU fallback"
+            return None
+
+    tried_gpu = False
+    if free_v >= lo_bytes + headroom:
+        tried_gpu = True
+        gpu_pair = _try_gpu_alloc()
+        if gpu_pair is not None:
+            return gpu_pair
+
+    n_sh = max(1, int(num_shards))
+    cur_avail = available_host_ram_bytes()
+    need_total = n_sh * lo_bytes + _A8_EXPERT_LO_HOST_RESERVE_BYTES
+    need_self = lo_bytes + _A8_EXPERT_LO_HOST_RESERVE_BYTES
+    if start_host_ram is not None:
+        host_ok = (int(start_host_ram) >= need_total) and (cur_avail is None or cur_avail >= need_self)
+    else:
+        host_ok = cur_avail is None or cur_avail >= need_total
+
+    if host_ok:
+        return (
+            torch.zeros(p_gu.shape, dtype=p_gu.dtype, device="cpu") if want_gu else None,
+            torch.zeros(p_dn.shape, dtype=p_dn.dtype, device="cpu") if want_dn else None,
         )
-    return (
-        torch.zeros(p_gu.shape, dtype=p_gu.dtype, device="cpu") if want_gu else None,
-        torch.zeros(p_dn.shape, dtype=p_dn.dtype, device="cpu") if want_dn else None,
+
+    if not tried_gpu and free_v >= lo_bytes:
+        gpu_pair = _try_gpu_alloc()
+        if gpu_pair is not None:
+            return gpu_pair
+
+    ram_detail = (
+        f"{cur_avail / (1 << 30):.2f} GiB available"
+        if cur_avail is not None else "unknown available"
+    )
+    if start_host_ram is not None and int(start_host_ram) < need_total:
+        ram_detail = (
+            f"{int(start_host_ram) / (1 << 30):.2f} GiB baseline available vs "
+            f"{need_total / (1 << 30):.2f} GiB needed across {n_sh} shard(s)"
+        )
+    else:
+        req = need_self if start_host_ram is not None else need_total
+        ram_detail = f"{ram_detail} vs {req / (1 << 30):.2f} GiB needed across {n_sh} shard(s)"
+    raise EvalError(
+        f"Layer {layer_idx}: insufficient GPU VRAM ({free_v / (1 << 30):.2f} GiB free for "
+        f"{lo_bytes / (1 << 30):.2f} GiB A8 expert residual buffers + {headroom / (1 << 30):.2f} GiB headroom) "
+        f"and insufficient host RAM ({ram_detail}) for CPU fallback"
     )
 
 
@@ -367,6 +424,7 @@ def _apply_hx_layer(
     sim_tp: int = 1,
     skipped_tables: list[str] | None = None,
     num_shards: int = 1,
+    start_host_ram: int | None = None,
 ) -> tuple[int, int]:
     """Overwrite quantized AND exact weights in decoder ``layer`` from ``hx``.
 
@@ -535,8 +593,19 @@ def _apply_hx_layer(
         # Keep A8 input RHTs (shared_u_gu / u_gu_list / u_dn_list) on the execution device, not p_all.device!
         raw_exec_dev = getattr(arch, "dev", None)
         exec_dev = torch.device(raw_exec_dev) if raw_exec_dev is not None else p_gu.device
+        def _bank_needs_a8(kind_: str) -> bool:
+            if not use_a8:
+                return False
+            for e_chk in range(E):
+                ent_chk = hx.entry(ex_map[e_chk][kind_])
+                if ent_chk["kind"] in MATRIX_KINDS and int(ent_chk.get("rot_in", 1)) > 1:
+                    return True
+            return False
+
         gu_lo, dn_lo = _allocate_expert_lo_pair(
             p_gu, p_dn, use_a8=use_a8, layer_idx=layer_idx, num_shards=num_shards,
+            need_gu=_bank_needs_a8("gate_up"), need_dn=_bank_needs_a8("down"),
+            start_host_ram=start_host_ram,
         )
         u_gu_list: list[RHT | None] = [None] * E
         u_dn_list: list[RHT | None] = [None] * E
